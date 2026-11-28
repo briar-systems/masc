@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-11-28
+
+### Changed
+
+- Requires mink `^0.3.0` and builds against mink 0.3.0, where 0.2.3 required `^0.2.0`.
+
+### Fixed
+
+- Inline assembly can name a scalar float or a narrow vector as the register operand of an SSE instruction, as in `movss {o}, {x}`, where every such name fell through to memory and a register-only operand was refused. The check that a row's register operand covers a class counted all 32 xmm registers, where the target holds only 16 below avx-512. It now counts the registers the target holds (#726).
+
 ## [0.2.3] - 2026-11-28
 
 ### Fixed
