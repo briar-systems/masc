@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-11-29
+
+### Changed
+
+- Requires mink `^0.4.0` and builds against mink 0.4.0, where 0.2.4 required `^0.3.0`.
+
 ## [0.2.4] - 2026-11-28
 
 ### Changed
