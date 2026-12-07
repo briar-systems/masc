@@ -86,6 +86,32 @@ same ids. Assembling the printed text again gives a file of the same bytes.
 A module that passes through mink's neutral object has its ids renumbered
 densely, so it reads back to an equivalent module.
 
+## Values
+
+Every row's effect states whether the instruction is a value, its `purity`
+(`masc.core.effect.Purity`): `pure` when its result is a function of its
+operands' values alone and it does nothing else, so a compiler may move it,
+run it where the source did not, merge two with the same operands and drop
+one whose result is unread, and `impure` otherwise. No SPIR-V row is left
+unstated. A row that accesses memory, orders accesses or transfers control
+is never pure, and neither is one whose behaviour is undefined for some
+operand values (the integer divisions and remainders, `OpConvertFToU` and
+`OpConvertFToS`, the access chains, `OpVectorExtractDynamic`), one that
+computes across invocations (the Derivative, Group and Non-Uniform classes,
+the cooperative matrix products), one that reads a clock or a state another
+instruction changes (`OpReadClockKHR`, `OpIsHelperInvocationEXT`), one that
+must stand where it stands (`OpSampledImage`), or one done for what it does
+(`OpEndPrimitive`, `OpSetMeshOutputsEXT`, `OpDemoteToHelperInvocation`).
+A result that is an undefined value or poison for some operand values, as a
+shift past the width or a float remainder by zero, leaves the row pure.
+
+Each row is stated by its class, its extended set, or itself, in
+`gen/data/spirv/purity.txt`, whose lines name their source and the reason.
+A decoration that makes operand values undefined behaviour, as
+`NoSignedWrap`, belongs to the module and is not in the row, so a compiler
+that decorates an instruction holds it to what the decoration adds. The
+other sets state no row yet, and their rows answer unstated.
+
 ## Targets
 
 `vulkan-spirv` defaults to the convention `shader` and a selection of
