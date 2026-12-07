@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-07
+
+### Added
+
+- Breaking: an effect states whether its row is a value, `Effect.purity` (`masc.core.effect.Purity`): `pure`, `impure` or `unstated`. A value's results are a function of its operands' values alone and it does nothing else, so a reader may move it, run it where the source did not, merge it with one of the same operands and drop it when its results are unread. Only `pure` grants that. `unstated` is the answer of a set whose data does not say, and grants nothing. The field is new in a record other repositories build and read (#737).
+- Every SPIR-V row states it, from the new topic `gen/data/spirv/purity.txt`, by class, by extended set or by row, each line with its source: 358 rows are pure and 906 are not. A row that accesses memory, orders accesses or transfers control is never pure, and neither is one whose behaviour is undefined for some operand values, one that computes across invocations, as a derivative or a group operation, or one that reads a clock or a state another instruction changes. The generator refuses a row no line covers and a line that contradicts the row's accesses, order or control. The other sets state nothing yet (#737).
+
+### Fixed
+
+- The sources of 241 lines of `gen/data/spirv/accesses.txt` no longer say a row "computes from its operands' values", which was false of `OpReadClockKHR` and `OpIsHelperInvocationEXT` and is now stated in one place, the purity topic (#737).
+
 ## [0.2.5] - 2026-11-29
 
 ### Changed
