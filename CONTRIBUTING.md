@@ -6,15 +6,14 @@ constructive, and professional.
 
 ## Building
 
-masc is built with the released Mach compiler named as `MACH_VERSION` in
-`.github/workflows/ci.yml`, as CI does, installed by that release's own
-script:
+masc is built with the newest released Mach compiler that the `mach` range in
+`mach.toml` allows, as CI does, installed by mach's script:
 
 ```bash
 git clone https://github.com/briar-systems/masc.git
 cd masc
-v=$(sed -n 's/^  MACH_VERSION: //p' .github/workflows/ci.yml)
-curl -fsSL "https://raw.githubusercontent.com/briar-systems/mach/v$v/dist/install.sh" | sh
+export MACH_VERSION="$(awk -F'"' '/^\[/{p=($0=="[project]")} p&&/^mach[ \t]*=/{print $2; exit}' mach.toml)"
+curl -fsSL "https://raw.githubusercontent.com/briar-systems/mach/main/dist/install.sh" | sh
 mach dep pull .
 mach build .
 ```
