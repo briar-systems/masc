@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-09
+
+### Changed
+
+- Breaking: requires mink `^0.6.0` and builds against mink 0.6.0, where 0.3.0 required `^0.4.0`. masc's public surface carries mink types, `core.diagnostic`'s `mink.base.fail.Fail` and the build state's mink catalogs and model among them, so a dependent moves to mink 0.6 with masc (#745).
+- Releases are `v*` tags on `main`, now the only long-lived branch, and CI and CD install the newest mach the `mach` range in `mach.toml` allows (#741, #742).
+
+### Fixed
+
+- The command line takes as many `--ext` values and mode flags as it is given or the registered sets declare, in storage sized to them, where it held them in fixed arrays of 64 extensions, 16 mode flags and 48 flags a command and refused past them with `cli.ext` or an internal failure. `cli.ext` is gone (#744).
+
 ## [0.3.0] - 2026-12-07
 
 ### Added
