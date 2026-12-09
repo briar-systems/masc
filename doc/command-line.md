@@ -176,7 +176,7 @@ error[target] the system has no environment named `musl`
 ```
 
 The codes seen from the command line are `cli.line`, `cli.flag_missing`,
-`cli.flag_conflict`, `cli.ext`, `cli.register`, `cli.memory`, `io.missing`, `io.read`,
+`cli.flag_conflict`, `cli.register`, `cli.memory`, `io.missing`, `io.read`,
 `io.write`, `target`, `target.unserved`, `target.syntax`, `target.mode`,
 `target.selection`, `object.read`, `object.write`, `object.format`,
 `asm.refused`, `asm.mode`, `asm.cause`, `disasm.refused`, `listing.module`,
@@ -195,7 +195,7 @@ warnings as `warning[<code>]`.
 | `--env name`              | the environment, default the target's                    |
 | `--abi name`              | the calling convention, default the target's             |
 | `--isa selection`         | the instruction set selection, default the target's      |
-| `--ext name`              | add one extension, repeatable, at most 64                |
+| `--ext name`              | add one extension, repeatable                            |
 | `--code-model name`       | the code model, default the target's                     |
 | `--syntax name`           | the assembly syntax, default the set's one syntax        |
 
