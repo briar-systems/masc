@@ -176,7 +176,7 @@ error[target] the system has no environment named `musl`
 ```
 
 The codes seen from the command line are `cli.line`, `cli.flag_missing`,
-`cli.flag_conflict`, `cli.ext`, `cli.register`, `cli.memory`, `io.missing`, `io.read`,
+`cli.flag_conflict`, `cli.register`, `cli.memory`, `io.missing`, `io.read`,
 `io.write`, `target`, `target.unserved`, `target.syntax`, `target.mode`,
 `target.selection`, `object.read`, `object.write`, `object.format`,
 `asm.refused`, `asm.mode`, `asm.cause`, `disasm.refused`, `listing.module`,
