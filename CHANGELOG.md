@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-10
+
+### Fixed
+
+- A reference to a label in a merged section was written as the section's symbol plus an addend. A PC-relative reference carries -4 in that addend, so a linker could not place it within the merged entry and refused the link. A label in a merged section is now named by its own local symbol, as GNU as does (#753).
+
+### Changed
+
+- Builds against mink 0.8.1.
+
 ## [0.6.0] - 2026-12-10
 
 ### Changed
