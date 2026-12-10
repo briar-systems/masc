@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-10
+
+### Changed
+
+- Depends on mink `^0.8.0` (PE delay-loaded imports, COFF merged literals, undefined-name refusal subjects), in masc and in gen. Nothing in masc's own surface changes, and the minor bump keeps masc's mink range in step with its consumers' flat resolution.
+
 ## [0.5.0] - 2026-12-10
 
 ### Changed
