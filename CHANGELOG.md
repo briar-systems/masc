@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-10
+
+### Fixed
+
+- An x86 instruction that decodes but has no spelling that reads back to the same bytes, such as `c1 c1 01` (`rol ecx, 1` reads to the shorter `d1` row), is listed and disassembled as one `.byte` run over its full length with its spelling as a comment. Disassembly stays in step after it, where before one byte went out as data and the rest decoded wrongly, and mach's `--emit asm` listing of `std.compat.sha1` is no longer refused. Every release listing of mach's own build reassembles to the same instructions as its object (#759).
+- A VEX, EVEX or XOP write of a vector register narrower than 512 bits states that it zeroes the register's upper bits, where it read as keeping them, and the APX zero-upper forms (`setzucc`, `imulzu`) state the same of their destination. Legacy SSE writes still keep the upper bits. A reader of these facts may now let the upper bits die, so a code generator can zero a ymm register with `vpxor xmm` (#727).
+
 ## [0.7.0] - 2026-12-10
 
 ### Changed
