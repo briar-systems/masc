@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-10
+
+### Changed
+
+- **Breaking:** `config.Hooks` gains `held`, the registers a configuration state is held in (vstart, vl and vtype on riscv V), and `config.holds(hooks, file, set)` answers whether an implicit register set touches only them. A consumer can now tell a row whose only implicit effect is on the configuration state apart from one with other hidden effects, so it may share or move such rows by the ordinary dependence rules. The contract is target-neutral, so x86 MXCSR, aarch64 FPCR and SVE's vector length state theirs the same way. A consumer building `Hooks` must state `held` (#755).
+- Builds against mink 0.9.0.
+
 ## [0.6.1] - 2026-12-10
 
 ### Fixed
