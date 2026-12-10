@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-10
+
+### Changed
+
+- masc builds on mink 0.7.0, which carries address significance as symbol flags and removes the address significance section kind. A consumer pinning masc pins mink `^0.7.0` with it.
+- `gen` checks its riscv profile levels against mink's riscv family levels before it writes `src/isa/riscv/gen_extension.mach` (#749).
+
 ## [0.4.0] - 2026-12-09
 
 ### Changed
