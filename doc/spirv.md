@@ -1,7 +1,7 @@
 # SPIR-V text
 
 The spir-v set serves `spirv`, run by the `vulkan` and `opencl` systems. Its
-one syntax is `spirv`, generated from the core grammar. The text is a
+syntax is generated from the core grammar. The text is a
 module's instructions in module order, one per line, and states no section,
 no header and no id bound. The header's version comes from the target's
 selection, and the bound follows from the ids.

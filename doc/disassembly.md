@@ -170,7 +170,6 @@ view than the object's is written under the directives that make it.
 
 ```
 $ masc listing d.s -t linux-x86_64
-	.intel_syntax noprefix
 	.globl "odd name"
 	.section .text, "ax", @progbits
 "odd name":

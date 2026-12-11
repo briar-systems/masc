@@ -122,7 +122,6 @@ $ masc assemble b.s -t linux-x86 --isa i386 -o b.o -vv
                             code_model  -
                             linkage     static
                             object      elf
-                            syntax      intel
 [  0.00] parse       619us  7 lines
 [  0.00] layout       12us  1 section
 [  0.00] encode       22us  13 B
@@ -177,7 +176,7 @@ error[target] the system has no environment named `musl`
 
 The codes seen from the command line are `cli.line`, `cli.flag_missing`,
 `cli.flag_conflict`, `cli.register`, `cli.memory`, `io.missing`, `io.read`,
-`io.write`, `target`, `target.unserved`, `target.syntax`, `target.mode`,
+`io.write`, `target`, `target.unserved`, `target.mode`,
 `target.selection`, `object.read`, `object.write`, `object.format`,
 `asm.refused`, `asm.mode`, `asm.cause`, `disasm.refused`, `listing.module`,
 `listing.refused`, `inline.operand`, `inline.refused`, `inline.encode`,
@@ -197,7 +196,6 @@ warnings as `warning[<code>]`.
 | `--isa selection`         | the instruction set selection, default the target's      |
 | `--ext name`              | add one extension, repeatable                            |
 | `--code-model name`       | the code model, default the target's                     |
-| `--syntax name`           | the assembly syntax, default the set's one syntax        |
 
 mink's target catalog resolves the target from these flags and checks every
 narrowing it is given. masc then checks the instruction set selection against
@@ -340,16 +338,16 @@ masc isas
 ```
 
 Lists every registered instruction set as a table under one header row, a
-row per set: the architectures it serves, its syntaxes with the established
-one first and its levels, each comma-joined, `-` for none. It takes no
+row per set: the architectures it serves and its levels, each comma-joined,
+`-` for none. It takes no
 operand.
 
 ```
 $ masc isas
-arches                             syntaxes  levels
-riscv64,riscv32,riscv64e,riscv32e  riscv     rv32i,rv64i,rv64gc,rva20u64,rva20s64,rva22u64,rva22s64,rva23u64,rva23s64,rvb23u64,rvb23s64
-x86,x86_64                         intel     x86-64,x86-64-v2,x86-64-v3,x86-64-v4
-wasm32,wasm64                      wat       wasm1,wasm2,wasm3
-spirv                              spirv     -
-aarch64,arm64e,arm64ec             aarch64   armv8-a,armv8.1-a,armv8.2-a,armv8.3-a,armv8.4-a,armv8.5-a,armv8.6-a,armv8.7-a,armv8.8-a,armv8.9-a,armv9-a,armv9.1-a,armv9.2-a,armv9.3-a,armv9.4-a,armv9.5-a,armv9.6-a,armv9.7-a,armv9.8-a
+arches                             levels
+riscv64,riscv32,riscv64e,riscv32e  rv32i,rv64i,rv64gc,rva20u64,rva20s64,rva22u64,rva22s64,rva23u64,rva23s64,rvb23u64,rvb23s64
+x86,x86_64                         x86-64,x86-64-v2,x86-64-v3,x86-64-v4
+wasm32,wasm64                      wasm1,wasm2,wasm3
+spirv                              -
+aarch64,arm64e,arm64ec             armv8-a,armv8.1-a,armv8.2-a,armv8.3-a,armv8.4-a,armv8.5-a,armv8.6-a,armv8.7-a,armv8.8-a,armv8.9-a,armv9-a,armv9.1-a,armv9.2-a,armv9.3-a,armv9.4-a,armv9.5-a,armv9.6-a,armv9.7-a,armv9.8-a
 ```

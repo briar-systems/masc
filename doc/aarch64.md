@@ -1,7 +1,7 @@
 # AArch64
 
-One set serves `aarch64`, `arm64e` and `arm64ec`. Its one syntax is
-`aarch64`, the vendor dialect, its templates generated from Arm's instruction
+One set serves `aarch64`, `arm64e` and `arm64ec`. Its syntax is the
+vendor dialect, its templates generated from Arm's instruction
 model.
 
 | fact               | AArch64                                              |

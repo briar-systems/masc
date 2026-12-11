@@ -292,7 +292,6 @@ A specifier is read only under the formats whose dialect reads it.
 
 ```
 # x86-64: sections, data, relocations, numbered labels, expressions
-    .intel_syntax noprefix
     .text
     .globl count
     .type count, @function
