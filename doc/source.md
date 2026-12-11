@@ -144,7 +144,13 @@ convention for that name, are:
 - ELF and COFF: `.text`, `.data`, `.bss`
 - Mach-O: `.text`, `.const`, `.cstring`, `.literal4`, `.literal8`,
   `.literal16`, `.data`, `.const_data`, `.static_data`, `.mod_init_func`,
-  `.mod_term_func`, `.bss`, `.tdata`
+  `.mod_term_func`, `.bss`, `.tdata`, `.tbss`
+- every format: `.strings N` and `.constants N`, a section of merged
+  strings of N-byte units or of merged N-byte constants, under the name the
+  format gives that kind, as `__TEXT,__cstring` or `__TEXT,__literal8` on
+  Mach-O. COFF, which has no merged section, holds each literal in a
+  select-any comdat named by the MSVC literal name. Each statement opens a
+  section of its own, except on Mach-O, which cuts one at its symbols
 
 `.pushsection` and `.popsection` keep a stack of sections, and `.previous`
 returns to the section before the current one.
@@ -163,7 +169,8 @@ returns to the section before the current one.
   `pure_instructions` and `debug`.
 - COFF: `"flags", selection, symbol`. The flag letters are `x` code, `d`
   initialized data, `b` uninitialized data, `i` link information, `w`
-  writable, `r` read only and `D` dropped by the link. The selections are
+  writable, `r` read only, `D` dropped by the link and `n` removed by the
+  link, a section no image loads. The selections are
   `discard`, `one_only`, `same_size`, `same_contents`, `largest` and
   `associative`.
 
@@ -176,6 +183,28 @@ returns to the section before the current one.
 
 `.subsections_via_symbols` states Mach-O's flag of the same name for the
 whole file.
+
+`.copy name, identity` continues the current section as the copy of the
+merged definition `name` of that 64-bit identity, which a link keeps one of
+per name and identity. ELF and COFF hold it as a section of the current
+one's kind in the group the copy's signature, `name%identity` in sixteen hex
+digits, signs. Mach-O holds it as an atom of the current section, which
+becomes a coalesced one, started by the next label placed, whose symbol
+is a weak definition. The identity is carried in the object either way.
+
+```
+    .section __TEXT,__textcoal_nt, coalesced, pure_instructions
+    .copy vector.init$u8, 0x6106117800006fdc
+vector.init$u8:
+```
+
+`.addrsig name, ...` states that the object lists which symbols' addresses
+are significant and adds the names to that list. A bare `.addrsig` states
+the list with no name added. An object that states no list leaves a linker
+to read significance from its relocations. A linker folding identical code
+never folds two symbols whose addresses are significant, so code that
+compares their addresses stays correct. ELF and COFF hold the list in
+`.llvm_addrsig` and Mach-O in `__DATA,__llvm_addrsig`.
 
 ## Call frames, unwind codes and lines
 
