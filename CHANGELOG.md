@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-11
+
+### Changed
+
+- The compiler range admits mach 8. masc takes mink `^0.10.2`.
+
+### Fixed
+
+- Every registered instruction set is held to the eight modes a mode state holds, so a ninth mode fails the registry's tests in place of being read past its arrays, and the loops that skipped modes past the eighth are gone (#743).
+- A COFF disassembly restates a literal comdat the COFF split made as the `.strings N` or `.constants N` that makes it, with its labels, so its `.Lc` symbols survive reassembly and the text reaches a fixpoint (#771).
+- An instruction the disassembler cannot read back is written by the dialect's raw instruction directive (aarch64 `.inst`, RISC-V `.insn`) where one encodes back to its bytes, so it stays code and prints one per line after reassembly (#772).
+- An inline statement the selection does not admit, written with names settled by their value, is refused for the requirement it lacks, not with the refusal of the last place its names were tried at (#777).
+
 ## [0.8.0] - 2026-12-10
 
 ### Added
