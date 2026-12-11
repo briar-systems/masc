@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-11
+
+### Changed
+
+- Breaking: a chosen register operand of an inline block is settled at the largest part of its offered class an instruction admits, before it falls back to memory. Examples are xmm in place of ymm, xmm0 to xmm15 of the 32, and the EVEX mask registers k1 to k7. A register constraint is now a class plus a range of its members, `inline.Registers{class, first, count, excluded}`, so `Constraint.class: u16` becomes `Constraint.register: Registers`. `inline.whole(class)` builds a whole-class constraint, and `inline.holds(ctx, m, reg)` says whether a register lies within one. A consumer places each operand within the part it was settled at (#783).
+
 ## [0.8.2] - 2026-12-11
 
 ### Changed
