@@ -198,6 +198,11 @@ is a weak definition. The identity is carried in the object either way.
 vector.init$u8:
 ```
 
+`.object "name"` names the object, over the name the assembler gives it
+from its output path. A COFF weak definition moves to a default named after
+the object, `.weak.<symbol>.default.<name>`, so a listing states the name its
+compiler gave.
+
 `.ct_begin` and `.ct_end` mark the statements between them, in one
 section, as code built to run in constant time. The object carries the
 ranges in mink's note, which a link and the constant-time walk read.
