@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `register.held_members` is a lookup. The view keeps, for each class, one past the highest number of a row it admits, set as `admit` admits the row. Before, each call counted down the class's members, and mirl 0.19's selection calls it for every row it tries, which made mach compile 18% more slowly (#792).
+
 ## [0.9.1] - 2026-12-11
 
 ### Changed
