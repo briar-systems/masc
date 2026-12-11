@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-10
+
+### Added
+
+- Listings and disassembly cover every object masc writes on ELF, COFF and Mach-O, and the text reads back to the same object. New format-neutral directives state what a listing used to drop (#764):
+  - `.strings N` and `.constants N` enter the nameless section of merged strings or N-byte constants on every format.
+  - `.copy name, identity` continues the current section as a copy of a merged definition.
+  - `.addrsig [name, ...]` states the object's address significance. The builder owns it (`build.signify`, `build.addressed`), and a label carries it to every symbol it becomes, including a moved weak's default.
+  - `.ct_begin` and `.ct_end` restate the constant-time ranges.
+  - `.object "name"` names the object, so a COFF weak default reads back under the same name.
+- Mach-O `.tbss`, and `.const_data` enters `__DATA_CONST,__const`. COFF gains the `n` (link-removed) section flag. `masc assemble` stamps the target's system and environment on the object (#764).
+
+### Changed
+
+- **Breaking:** `lgdt`, `lidt`, `sgdt` and `sidt` have one spelling at every code width, taking that width's addressing. `lgdtw`, `lgdtd`, `lidtw`, `lidtd`, `sgdtw`, `sgdtd`, `sidtw` and `sidtd` are removed (mach#5276).
+- **Breaking:** far transfers are spelled by masc's own words: `jmp sel:off`, `call sel:off`, and `jmp far word|dword|qword [m]`. `ljmp` and `lcall` are removed. A form that exists only at another code width is refused naming the widths that have it (mach#5278).
+- mink ^0.10.0.
+
+### Fixed
+
+- A listing comments an instruction written as `.byte` in the form it was built in, not the last form the speller tried, so no stray `{store}` marker appears (#767).
+
 ### Removed
 
 - **Breaking:** the syntax axis. Every instruction set has one syntax, so nothing chooses between syntaxes any more (#774). These are gone:
