@@ -41,6 +41,20 @@ RISC-V's `ld a0, {m}` for `16(sp)`.
 the instruction does not admit every value the constraint does, so a
 location the allocator later chooses within the constraint always encodes.
 
+A register constraint is a class and a range of its members, as an
+instruction's register operand states one: the members numbered from a
+first, how many, and the numbers it excludes. A consumer states a whole
+class. A chosen operand, whose place masc settles, starts at an immediate
+where it is a constant, then at the whole class it is offered, then memory.
+Where a statement refuses its registers but admits part of them, it settles
+at the largest part instead of memory: the widest class viewed in the low
+bits of the offered one, then the most members. So a 128-bit vector held in
+the ymm class is placed in an xmm register for `addps`, and a float held in
+the 32 xmm registers of avx-512 is placed in xmm0 to xmm15 for the legacy
+`movss`, which reaches no higher. Each statement naming the operand narrows
+it further until all admit it, and the consumer places it within what it
+settled at, as `placed_as` answers and `holds` checks.
+
 ## The inline command
 
 ```

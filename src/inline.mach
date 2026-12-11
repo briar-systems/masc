@@ -36,7 +36,9 @@
 # read: it starts at the first place its choice offers, an immediate, then a
 # register, then memory, a statement that refuses it at one moves it to the
 # next, and every statement is read again, so it ends at the first place
-# every statement naming it takes. effects reads the block the same way and leaves
+# every statement naming it takes. a statement that refuses its registers
+# but admits part of them, a class viewed in their low bits or fewer
+# members, settles it at the largest part before memory. effects reads the block the same way and leaves
 # each name's operand without a value, so the footprint is the block's own
 # registers, flags, accesses, stack and control, and what a name's operand
 # does is the role the consumer stated for it. encode reads the block again
@@ -128,15 +130,32 @@ pub rec Choice {
     class:     u16;
 }
 
+# registers of one class an operand may be placed in: the members the view holds numbered from `first`, `count` of them,
+# but the numbers `excluded` lists, a range as a row operand's register range states one. `whole` is every member, and a
+# chosen operand settles at a part of its class or of a view within it where an instruction admits no more, as xmm0 to
+# xmm15 at a legacy sse row under avx-512, xmm within the ymm class at an sse row, k1 to k7 at an evex write mask, p0 to
+# p7 at an sve governing predicate, or x8 to x15 at a risc-v compressed row
+# ---
+# class:    the class of the set's register file, by its handle
+# first:    the lowest number admitted
+# count:    how many numbers are admitted from first, 0 for every number to the last member the view holds
+# excluded: the numbers within the range never admitted, static or held by the block that settled them
+pub rec Registers {
+    class:    u16;
+    first:    u32;
+    count:    u32;
+    excluded: operand.Numbers;
+}
+
 # what an operand of a block may be placed in
 # ---
-# class:     a register of this class of the set's register file, by its handle
+# register:  a register of these
 # memory:    memory the block addresses
 # immediate: a constant of this kind
 # chosen:    the first of the choice's places the instruction takes at every name of the operand, which `parse` settles
 #            and `placed_as` answers
 pub tag Constraint: u8 {
-    class: u16;
+    register: Registers;
     memory;
     immediate: Immediate;
     chosen:    Choice;
@@ -283,6 +302,8 @@ rec Item {
 #              constraint the place it is settled at
 # choices:     each operand's constraint as the consumer gave it
 # count:       how many operands there are
+# narrowings:  for each operand, the largest part of its place a row of the statement read last admits, none for none
+# starved:     whether the allocator refused a probe the room it took
 # refused:     the operand whose name a probe refused last, NO_NAME for none
 # spelled:     the operands' names, each followed by a nul
 # spelled_len: its length
@@ -291,6 +312,7 @@ rec Item {
 # data:        each data directive's values
 # writes:      each declaration's registers
 # accesses:    the accesses the last effects answered, which the footprint it filled points into
+# merged:      the exclusion lists a settled place holds that no row states
 # views:       the contexts its state directives put in force, each at its own state, held as long as the block, as
 #              the builder keeps the context it wrote a statement under
 # stores:      the reader's storage, grown to the largest statement read
@@ -307,6 +329,8 @@ rec Parsed {
     modes:       mode.State;
     operands:    *Operand;
     choices:     *Constraint;
+    narrowings:  *opt[Registers];
+    starved:     bool;
     count:       u32;
     refused:     u32;
     spelled:     *u8;
@@ -316,9 +340,16 @@ rec Parsed {
     data:        vector.Vector[u64];
     writes:      vector.Vector[register.Id];
     accesses:    vector.Vector[effect.Access];
+    merged:      vector.Vector[Merged];
     views:       vector.Vector[*narrow.Narrowed];
     stores:      core_syntax.Stores;
     spans:       [SPANS]usize;
+}
+
+# an exclusion list a block holds, its numbers and the room taken for them
+rec Merged {
+    at:   *u32;
+    size: u32;
 }
 
 # the state a numbered label of an encode holds: the label it named last and the one a reference ahead made
@@ -564,7 +595,7 @@ fun name_read(context: ptr, r: *core_syntax.Reader, desc: *operand.Operand, out:
     val n: *Name = opt_found.some;
     r.at = at + n.len;
     var err_probe: err[diagnostic.Diagnostic] = err[diagnostic.Diagnostic].ok{};
-    if (g.locations == nil) { err_probe = probe(g.p, r, desc, ?g.p.operands[n.operand].constraint, at, n.len, out); }
+    if (g.locations == nil) { err_probe = probe(g.p, r, desc, n.operand, at, n.len, out); }
     or                      { err_probe = placed(r, desc, ?g.locations[n.operand], at, n.len, out); }
     if (sel err_probe.err) {
         r.at        = at;
@@ -626,12 +657,169 @@ fun covers_immediate(imm: *operand.Immediate, c: *Immediate) bool {
     ret have.low <= want.low && want.high <= have.high;
 }
 
-# whether register operand `reg` admits every register of class `class` the context's view holds
-fun covers_class(ctx: *state.Context, reg: *operand.Register, class: u16) bool {
-    if (operand.find(reg.classes, class) < 0)    { ret false; }
-    if (reg.first != 0 || reg.excluded.len != 0) { ret false; }
-    if (reg.count == 0)                          { ret true; }
-    ret reg.count::u64 >= register.held_members(ctx.view, class);
+# every member of class `class` the view holds
+pub fun whole(class: u16) Registers {
+    ret Registers{class: class, first: 0, count: 0, excluded: operand.NO_NUMBERS};
+}
+
+# the number past the last of `m`'s range the view holds of its class, `m.first` where it holds none of it
+fun range_end(ctx: *state.Context, m: *Registers) u32 {
+    val held: u32 = register.held_members(ctx.view, m.class)::u32;
+    if (m.first >= held)                          { ret m.first; }
+    if (m.count == 0 || held - m.first < m.count) { ret held; }
+    ret m.first + m.count;
+}
+
+# whether `m` admits register number `n` of its class, the view aside
+fun numbers(ctx: *state.Context, m: *Registers, n: u32) bool {
+    ret n >= m.first && n < range_end(ctx, m) && !operand.holds_number(m.excluded, n);
+}
+
+# how many registers `m` admits through the view
+fun admitted_count(ctx: *state.Context, m: *Registers) u32 {
+    var c: u32 = 0;
+    var n: u32 = m.first;
+    for (n < range_end(ctx, m)) {
+        if (numbers(ctx, m, n) && admitted_member(ctx, make_id(m.class, n))) { c = c + 1; }
+        n = n + 1;
+    }
+    ret c;
+}
+
+fun make_id(class: u16, n: u32) register.Id {
+    ret register.make(class, n::u16);
+}
+
+fun admitted_member(ctx: *state.Context, id: register.Id) bool {
+    val err_held: err[register.Absent] = register.admitted(ctx.view, id);
+    ret sel err_held.ok;
+}
+
+# whether `m` admits register `reg` under the context `ctx`: a member of its class the view holds, in its range and not
+# among the numbers it excludes
+pub fun holds(ctx: *state.Context, m: *Registers, reg: register.Id) bool {
+    if (reg == register.NONE || register.class_of(reg) != m.class) { ret false; }
+    ret numbers(ctx, m, register.number_of(reg)::u32) && admitted_member(ctx, reg);
+}
+
+# whether register operand `reg` admits every register `m` does through the context's view
+fun covers(ctx: *state.Context, reg: *operand.Register, m: *Registers) bool {
+    if (operand.find(reg.classes, m.class) < 0) { ret false; }
+    val held: u32 = register.held_members(ctx.view, m.class)::u32;
+    var n:    u32 = m.first;
+    for (n < range_end(ctx, m)) {
+        if (numbers(ctx, m, n) && admitted_member(ctx, make_id(m.class, n))) {
+            if (!operand.within(reg, n, held) || operand.excludes_number(reg, n)) { ret false; }
+        }
+        n = n + 1;
+    }
+    ret true;
+}
+
+# the largest registers row operand `reg` admits in full within `m`: of `m`'s class or of a class viewed in its low bits,
+# the widest first, then the one of most members, their range `m`'s narrowed to the row's, a view's members numbered as
+# the registers they lie within are (`registry__views_number_as_their_wholes`), and a range of every member its class
+# holds stated whole (`whole`). none where it admits none, or none fewer than `m`, so each narrowing strictly shrinks
+# the place a re-read settles at
+fun narrowed(p: *Parsed, ctx: *state.Context, reg: *operand.Register, m: *Registers) opt[Registers] {
+    val file:  *register.File = ctx.view.file;
+    val now:   u32            = admitted_count(ctx, m);
+    val wide:  u64            = register.width_most(file, m.class);
+    var found: opt[Registers] = opt[Registers].none{};
+    var best:  u64            = 0;
+    var most:  u32            = 0;
+    var i:     u32            = 0;
+    for (i < reg.classes.len) {
+        val c: u16 = reg.classes.at[i];
+        i = i + 1;
+        val w: u64 = register.width_most(file, c);
+        if (c != m.class) {
+            val opt_view: opt[register.View] = register.view_of(file, c, m.class);
+            if (sel opt_view.none) { cnt; }
+            val at: register.Placement = opt_view.some.placement;
+            if (at.offset.fixed != 0 || at.offset.per != 0 || w >= wide) { cnt; }
+        }
+        val held:  u32 = register.held_members(ctx.view, c)::u32;
+        var first: u32 = m.first;
+        if (reg.first > first) { first = reg.first; }
+        var carried: Registers = Registers{class: c, first: m.first, count: m.count, excluded: operand.NO_NUMBERS};
+        var end:     u32       = range_end(ctx, ?carried);
+        val row_end: u32       = reg.first + operand.span(reg, held);
+        if (row_end < end) { end = row_end; }
+        if (end <= first)  { cnt; }
+        val opt_excluded: opt[operand.Numbers] = merged(p, m.excluded, reg.excluded, first, end);
+        if (sel opt_excluded.none) {
+            p.starved = true;
+            ret opt[Registers].none{};
+        }
+        var r: Registers = Registers{class: c, first: first, count: end - first, excluded: opt_excluded.some};
+        if (first == 0 && end >= held && opt_excluded.some.len == 0) { r = whole(c); }
+        val n: u32 = admitted_count(ctx, ?r);
+        if (n == 0 || (c == m.class && n >= now)) { cnt; }
+        if (w > best || (w == best && n > most)) {
+            found = opt[Registers].some{r};
+            best  = w;
+            most  = n;
+        }
+    }
+    ret found;
+}
+
+# `m` kept as the part operand `k` settles at should the statement be refused, where it is wider than the part a row
+# offered before it, or as wide with more members
+fun offer_narrowed(p: *Parsed, ctx: *state.Context, k: u32, m: Registers) {
+    val o: opt[Registers] = p.narrowings[k];
+    if (sel o.some) {
+        var had:  Registers      = o.some;
+        var now:  Registers      = m;
+        val file: *register.File = ctx.view.file;
+        val was:  u64            = register.width_most(file, had.class);
+        val is:   u64            = register.width_most(file, now.class);
+        if (is < was || (is == was && admitted_count(ctx, ?now) <= admitted_count(ctx, ?had))) { ret; }
+    }
+    p.narrowings[k] = opt[Registers].some{m};
+}
+
+# the numbers from `first` below `end` that `a` or `b` lists: one of them where it lists all of them, else a list the
+# block holds. none when the allocator refused
+fun merged(p: *Parsed, a: operand.Numbers, b: operand.Numbers, first: u32, end: u32) opt[operand.Numbers] {
+    if (lists_all(a, b, first, end)) { ret opt[operand.Numbers].some{a}; }
+    if (lists_all(b, a, first, end)) { ret opt[operand.Numbers].some{b}; }
+    val res_held: res[*u32, A.Error] = A.allocate[u32](p.a, (a.len + b.len)::usize);
+    if (sel res_held.err) { ret opt[operand.Numbers].none{}; }
+    val at: *u32 = res_held.ok;
+    var n:  u32  = 0;
+    var i:  u32  = 0;
+    for (i < a.len) {
+        at[n] = a.at[i];
+        n     = n + 1;
+        i     = i + 1;
+    }
+    i = 0;
+    for (i < b.len) {
+        if (!operand.holds_number(a, b.at[i])) {
+            at[n] = b.at[i];
+            n     = n + 1;
+        }
+        i = i + 1;
+    }
+    val list: operand.Numbers = operand.Numbers{at: at, len: n};
+    if (!held(vector.push[Merged](?p.merged, Merged{at: at, size: a.len + b.len}))) {
+        A.deallocate[u32](p.a, at, (a.len + b.len)::usize);
+        ret opt[operand.Numbers].none{};
+    }
+    ret opt[operand.Numbers].some{list};
+}
+
+# whether `a` lists every number from `first` below `end` that `b` does
+fun lists_all(a: operand.Numbers, b: operand.Numbers, first: u32, end: u32) bool {
+    var i: u32 = 0;
+    for (i < b.len) {
+        val n: u32 = b.at[i];
+        if (n >= first && n < end && !operand.holds_number(a, n)) { ret false; }
+        i = i + 1;
+    }
+    ret true;
 }
 
 # whether `desc` is an operand of the row the reader reads that the row fixes to one register, as the al of x86's
@@ -649,24 +837,29 @@ fun fixed_operand(r: *core_syntax.Reader, desc: *operand.Operand) bool {
     ret false;
 }
 
-# a register of class `class` the view holds, one that is neither the stack pointer nor reads zero where the class has
-# one, none when it holds none
-fun member(ctx: *state.Context, class: u16) opt[register.Id] {
+# a register `m` admits, one that is neither the stack pointer nor reads zero where the class has one, the highest
+# numbered first, none when it admits none. a row that admits the highest member of a range most often admits every
+# member, where a shorter form takes the low ones, as an evex row reaching xmm16 to xmm31 that the vex row's form
+# encodes below them, so the probe reads the row whose reach the range needs
+fun member(ctx: *state.Context, m: *Registers) opt[register.Id] {
     val file:  *register.File = ctx.view.file;
-    var first: register.Id    = register.NONE;
+    var found: register.Id    = register.NONE;
+    var last:  register.Id    = register.NONE;
     var i:     u32            = 0;
     for (i < file.register_count) {
-        val reg:      *register.Register   = ?file.registers[i];
-        val id:       register.Id          = register.id_of(reg);
-        val err_held: err[register.Absent] = register.admitted(ctx.view, id);
-        if (reg.class == class && sel err_held.ok) {
-            if ((reg.flags & (register.STACK | register.ZERO)) == 0) { ret opt[register.Id].some{id}; }
-            if (first == register.NONE)                              { first = id; }
+        val reg: *register.Register = ?file.registers[i];
+        val id:  register.Id        = register.id_of(reg);
+        if (reg.class == m.class && holds(ctx, m, id)) {
+            if ((reg.flags & (register.STACK | register.ZERO)) == 0) {
+                if (found == register.NONE || register.number_of(id) > register.number_of(found)) { found = id; }
+            }
+            or (last == register.NONE) { last = id; }
         }
         i = i + 1;
     }
-    if (first == register.NONE) { ret opt[register.Id].none{}; }
-    ret opt[register.Id].some{first};
+    if (found != register.NONE) { ret opt[register.Id].some{found}; }
+    if (last == register.NONE)  { ret opt[register.Id].none{}; }
+    ret opt[register.Id].some{last};
 }
 
 # a register of `reg`'s classes the view holds, the stack pointer where they hold it
@@ -688,17 +881,26 @@ fun base_of(ctx: *state.Context, reg: *operand.Register) register.Id {
     ret first;
 }
 
-# the probe a name of constraint `c` reads as operand `desc`, refused at the name where `desc` does not admit every value
-# `c` does
-fun probe(p: *Parsed, r: *core_syntax.Reader, desc: *operand.Operand, c: *Constraint, at: usize, len: usize, out: *operand.Value) err[diagnostic.Diagnostic] {
+# the probe a name of operand `k` reads as operand `desc`, refused at the name where `desc` does not admit every value
+# its constraint does
+fun probe(p: *Parsed, r: *core_syntax.Reader, desc: *operand.Operand, k: u32, at: usize, len: usize, out: *operand.Value) err[diagnostic.Diagnostic] {
+    val c:     *Constraint    = ?p.operands[k].constraint;
     val shape: *operand.Shape = ?desc.shape;
-    if (sel c.class) {
+    if (sel c.register) {
         if (sel shape.register) {
-            if (covers_class(r.ctx, ?shape.register, c.class) && !fixed_operand(r, desc)) {
-                val opt_reg: opt[register.Id] = member(r.ctx, c.class);
-                if (sel opt_reg.some) {
-                    @out = operand.Value.register{opt_reg.some};
-                    ret err[diagnostic.Diagnostic].ok{};
+            if (!fixed_operand(r, desc)) {
+                if (covers(r.ctx, ?shape.register, ?c.register)) {
+                    val opt_reg: opt[register.Id] = member(r.ctx, ?c.register);
+                    if (sel opt_reg.some) {
+                        @out = operand.Value.register{opt_reg.some};
+                        ret err[diagnostic.Diagnostic].ok{};
+                    }
+                }
+                or (sel p.choices[k].chosen) {
+                    # a chosen operand the row admits in part is offered the largest part it admits, which a refusal of
+                    # the whole statement settles it at
+                    val opt_narrowed: opt[Registers] = narrowed(p, r.ctx, ?shape.register, ?c.register);
+                    if (sel opt_narrowed.some) { offer_narrowed(p, r.ctx, k, opt_narrowed.some); }
                 }
             }
         }
@@ -885,6 +1087,8 @@ fun make(a: *A.Allocator, text: View, origin: diagnostic.Position, s: *set.Set, 
     p.modes       = mode.initial(?s.assembly);
     p.operands    = nil;
     p.choices     = nil;
+    p.narrowings  = nil;
+    p.starved     = false;
     p.count       = operands.len;
     p.refused     = NO_NAME;
     p.spelled     = nil;
@@ -895,6 +1099,7 @@ fun make(a: *A.Allocator, text: View, origin: diagnostic.Position, s: *set.Set, 
     p.writes      = vector.init[register.Id](a);
     p.accesses    = vector.init[effect.Access](a);
     p.views       = vector.init[*narrow.Narrowed](a);
+    p.merged      = vector.init[Merged](a);
     p.stores      = core_syntax.stores(a);
     val res_copied: res[*u8, A.Error] = A.allocate[u8](a, text.len);
     if (sel res_copied.err) {
@@ -932,6 +1137,12 @@ fun make(a: *A.Allocator, text: View, origin: diagnostic.Position, s: *set.Set, 
         ret opt[*Parsed].none{};
     }
     p.choices = res_choices.ok;
+    val res_narrowings: res[*opt[Registers], A.Error] = A.allocate[opt[Registers]](a, operands.len::usize);
+    if (sel res_narrowings.err) {
+        parsed_dnit(p);
+        ret opt[*Parsed].none{};
+    }
+    p.narrowings = res_narrowings.ok;
     var at: usize = 0;
     k = 0;
     for (k < operands.len) {
@@ -955,10 +1166,17 @@ fun make(a: *A.Allocator, text: View, origin: diagnostic.Position, s: *set.Set, 
 # everything `p` holds given back, and `p` itself
 fun parsed_dnit(p: *Parsed) {
     val a: *A.Allocator = p.a;
-    if (p.text != nil)     { A.deallocate[u8](a, p.text, p.len); }
-    if (p.spelled != nil)  { A.deallocate[u8](a, p.spelled, p.spelled_len); }
-    if (p.operands != nil) { A.deallocate[Operand](a, p.operands, p.count::usize); }
-    if (p.choices != nil)  { A.deallocate[Constraint](a, p.choices, p.count::usize); }
+    if (p.text != nil)       { A.deallocate[u8](a, p.text, p.len); }
+    if (p.spelled != nil)    { A.deallocate[u8](a, p.spelled, p.spelled_len); }
+    if (p.operands != nil)   { A.deallocate[Operand](a, p.operands, p.count::usize); }
+    if (p.choices != nil)    { A.deallocate[Constraint](a, p.choices, p.count::usize); }
+    if (p.narrowings != nil) { A.deallocate[opt[Registers]](a, p.narrowings, p.count::usize); }
+    var m: usize = 0;
+    for (m < p.merged.len) {
+        A.deallocate[u32](a, p.merged.data[m].at, p.merged.data[m].size::usize);
+        m = m + 1;
+    }
+    vector.dnit[Merged](?p.merged);
     vector.dnit[Item](?p.items);
     vector.dnit[Name](?p.names);
     vector.dnit[u64](?p.data);
@@ -1249,8 +1467,14 @@ fun check(p: *Parsed, index: u32, got: *vector.Vector[diagnostic.Diagnostic]) bo
     var g:  Reading = Reading{p: p, item: it, index: index, locations: nil, b: nil, numbered: nil, spelled: nil, named: nil, failed: opt[build_refusal.Refusal].none{}};
     var ex: relax.Expansion;
     p.refused = NO_NAME;
+    var k: u32 = 0;
+    for (k < p.count) {
+        p.narrowings[k] = opt[Registers].none{};
+        k               = k + 1;
+    }
     val res_read: res[err[diagnostic.Diagnostic], A.Error] = read_statement(?g, it.view, ?p.modes, ?ex);
     if (sel res_read.err)     { ret false; }
+    if (p.starved)            { ret false; }
     if (!sel res_read.ok.err) { ret true; }
     # a statement refused where no probe refused a name may refuse a place one of its names took, as an immediate read
     # as the displacement of an address it spells in part, so its last chosen name not yet in memory is the cause
@@ -1404,12 +1628,13 @@ fun keeps(kept: *vector.Vector[Kept], i: u32) bool {
 fun first_place(c: Constraint) Constraint {
     if (!(sel c.chosen))   { ret c; }
     if (c.chosen.constant) { ret Constraint.immediate{c.chosen.immediate}; }
-    if (c.chosen.register) { ret Constraint.class{c.chosen.class}; }
+    if (c.chosen.register) { ret Constraint.register{whole(c.chosen.class)}; }
     ret Constraint.memory{};
 }
 
 # the operand a probe refused last settled at the place its choice tries after the one it is at, false when it is no
-# chosen operand or has no place left
+# chosen operand or has no place left: from registers, the largest part of them a row of the statement admits, then
+# memory
 fun demoted(p: *Parsed) bool {
     if (p.refused >= p.count) { ret false; }
     val k:     u32        = p.refused;
@@ -1417,10 +1642,17 @@ fun demoted(p: *Parsed) bool {
     if (!(sel given.chosen)) { ret false; }
     val now: Constraint = p.operands[k].constraint;
     if (sel now.immediate && given.chosen.register) {
-        p.operands[k].constraint = Constraint.class{given.chosen.class};
+        p.operands[k].constraint = Constraint.register{whole(given.chosen.class)};
         ret true;
     }
-    if (sel now.immediate || sel now.class) {
+    val opt_part: opt[Registers] = p.narrowings[k];
+    if (sel now.register) {
+        if (sel opt_part.some) {
+            p.operands[k].constraint = Constraint.register{opt_part.some};
+            ret true;
+        }
+    }
+    if (sel now.immediate || sel now.register) {
         p.operands[k].constraint = Constraint.memory{};
         ret true;
     }
@@ -1858,10 +2090,10 @@ fun refused(message: str) err[build_refusal.Refusal] {
     ret err[build_refusal.Refusal].err{build_refusal.Refusal{message: message, label: operand.NO_SYMBOL, detail: build_refusal.Detail.none{}}};
 }
 
-# whether location `v` lies within constraint `c`
-fun fits(c: *Constraint, v: *Location) bool {
-    if (sel c.class)  { ret sel v.register && register.class_of(v.register) == c.class; }
-    if (sel c.memory) { ret sel v.memory; }
+# whether location `v` lies within constraint `c` under the context `ctx`
+fun fits(ctx: *state.Context, c: *Constraint, v: *Location) bool {
+    if (sel c.register) { ret sel v.register && holds(ctx, ?c.register, v.register); }
+    if (sel c.memory)   { ret sel v.memory; }
     if (sel c.immediate) {
         if (sel v.symbol) { ret c.immediate.symbolic; }
         if (sel v.immediate) {
@@ -2033,7 +2265,7 @@ pub fun encode(blk: *Block, locations: Locations, b: *build_state.Builder, uses:
     if (build.format_of(b) != p.format) { ret refused(FORMAT); }
     var k: u32 = 0;
     for (k < p.count) {
-        if (!fits(?p.operands[k].constraint, ?locations.at[k])) { ret refused(UNFIT); }
+        if (!fits(p.ctx, ?p.operands[k].constraint, ?locations.at[k])) { ret refused(UNFIT); }
         k = k + 1;
     }
     var numbered: vector.Vector[Numbered]    = vector.init[Numbered](p.a);
