@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-11
+
+### Changed
+
+- masc requires mach 8 (`mach = "^8"`). Dependencies are pinned in `mach.toml` by `pin`, as mach 8 reads them, in place of gitlinks. masc takes mink `^0.10.4`, its mach 8 release, and pins std 10.8.3, yaml 0.1.1, deflate 0.1.3, zstd 0.1.1 and crypto 0.30.2, with json 0.1.2 in `gen/`. mach 7 users keep 0.8.2, since 7.17 skips a release whose range excludes it. 0.9.1 carries 0.9.0's changes, since 0.9.0 was never published (mach#5311).
+
 ## [0.9.0] - 2026-12-11
 
 ### Changed
