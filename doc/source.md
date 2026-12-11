@@ -198,6 +198,10 @@ is a weak definition. The identity is carried in the object either way.
 vector.init$u8:
 ```
 
+`.ct_begin` and `.ct_end` mark the statements between them, in one
+section, as code built to run in constant time. The object carries the
+ranges in mink's note, which a link and the constant-time walk read.
+
 `.addrsig name, ...` states that the object lists which symbols' addresses
 are significant and adds the names to that list. A bare `.addrsig` states
 the list with no name added. An object that states no list leaves a linker

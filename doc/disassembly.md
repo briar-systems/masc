@@ -115,7 +115,8 @@ significant address of a section symbol or a nameless one.
 A copy of a merged definition whose identity the object holds by its symbol
 rather than by a section's group, as on Mach-O, is stated by `.copy name,
 identity` before its label. An object that lists the symbols whose addresses
-are significant restates the list by `.addrsig` lines.
+are significant restates the list by `.addrsig` lines, and the constant-time
+ranges its mink note carries print as `.ct_begin` and `.ct_end` lines.
 
 Line records are restated as `.file` and `.loc` lines, and call frame
 records as `.cfi_*` lines: `.cfi_startproc` right after the label of the
