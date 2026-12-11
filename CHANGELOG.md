@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-11
+
+### Changed
+
+- masc takes mink `^0.10.3`, and dependencies move to their releases that admit mach 8: std 10.8.3, crypto 0.30.2, deflate 0.1.3, json 0.1.2, yaml 0.1.1 and zstd 0.1.1.
+
+### Fixed
+
+- COFF and Mach-O objects write their symbol tables in a canonical order set from the symbols' own facts, not from the order labels were made, so a listing reassembles to the same bytes as the object it came from (#770).
+- At a tail call through a call model, the constant-time walk applies the callee's model as it does at a call, so a function that tail-calls a trusted callee and declares a public result is no longer refused for the dead registers at the jump (#786).
+
 ## [0.8.1] - 2026-12-11
 
 ### Changed
