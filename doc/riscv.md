@@ -2,7 +2,7 @@
 
 One set serves `riscv64`, `riscv32`, `riscv64e` and `riscv32e`. The width and
 the base are state, not extensions: an isa string states both, `rv32` or
-`rv64` and `i` or `e`. Its one syntax is `riscv`, the vendor dialect.
+`rv64` and `i` or `e`. Its syntax is the vendor dialect.
 
 | fact               | RISC-V                                                |
 |--------------------|-------------------------------------------------------|
@@ -51,7 +51,6 @@ $ masc assemble b.s -t linux-riscv32 --abi ilp32 --isa rv32imac -o b2.o -vv
                             code_model  medany
                             linkage     static
                             object      elf
-                            syntax      riscv
 [  0.00] parse       306us  7 lines
 [  0.00] layout      2.1us  1 section
 [  0.00] encode       64us  10 B

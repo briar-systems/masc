@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- **Breaking:** the syntax axis. Every instruction set has one syntax, so nothing chooses between syntaxes any more (#774). These are gone:
+  - the directives `.intel_syntax` and `.att_syntax`, which now read as unknown directives, and the syntax line a listing opened with
+  - the `--syntax` flag on `assemble`, `listing`, `disassemble`, `inline` and `walk`, the `syntax` target fact and the `target.syntax` refusal
+  - the `syntaxes` column of `masc isas`
+  - `source.Edit.syntax`, `source.Edit.unsupported` and `source.syntax_of`, and the syntax that `.push` saved
+  - `set.Set.syntaxes`, which becomes `syntax`, the set's one `*syntax.Syntax`, along with `syntax.Syntaxes`, `syntax.NO_SYNTAXES` and `syntax.find`
+  - `syntax.Syntax.name` and `syntax.Syntax.register`, the register prefix no syntax wrote
+  - the `syntax` field of `model.Options`, `listing.Options` and `disasm.Options`, along with `listing.DEFAULT` and the `NO_SYNTAX` refusals of the model, the builder, the listing and the disassembler
+  - the builder's `trait.in_syntax` and `trait.syntax_of`, and the `syntax` field of `Fragment`, `Snapshot`, `Builder` and `Statement`
+  - `tool.target.Request.syntax`, `Target.syntax` and `target.SYNTAX`
+
 ## [0.7.1] - 2026-12-10
 
 ### Fixed

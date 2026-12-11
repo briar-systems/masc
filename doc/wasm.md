@@ -1,6 +1,6 @@
 # WebAssembly text
 
-The wasm set serves `wasm32` and `wasm64`. Its one syntax is `wat`, the
+The wasm set serves `wasm32` and `wasm64`. Its syntax is the
 WebAssembly text format of release 3.0. The `wasi` system runs `wasm32`, and
 its object format is a wasm module. No system of mink's catalog runs
 `wasm64` yet:

@@ -72,7 +72,6 @@ $ masc assemble avx.s -t linux-x86_64 --isa x86-64-v3 -o avx.o -vv
                             code_model  small
                             linkage     static
                             object      elf
-                            syntax      intel
 [  0.00] parse       688us  3 lines
 [  0.00] layout      3.5us  1 section
 [  0.00] encode       23us  4 B
@@ -110,7 +109,6 @@ wider view around the statements written under it:
 
 ```
 $ masc listing isa2.s -t linux-x86_64
-	.intel_syntax noprefix
 	.section .text, "ax", @progbits
 	.isa cx8,cmov,x87,fxsr,osfxsr,mmx,sce,sse,sse2,sse3,ssse3,sse41,sse42,cx16,lahf,popcnt,movbe,xsave,osxsave,bmi1,bmi2,lzcnt,avx,f16c,fma,avx2
 	vpaddd ymm0, ymm1, ymm2
