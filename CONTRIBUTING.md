@@ -18,7 +18,7 @@ mach dep pull .
 mach build .
 ```
 
-The library artifact is `masc-lib`, whose entry is `src/lib/masc.mach`, and
+The library artifact is `libmasc`, whose entry is `src/lib/masc.mach`, and
 the program is `masc`, whose entry is `src/bin/masc.mach`. `mach build .`
 builds the library alone, `mach build . -a masc` the program, and
 `mach build . --all` both for every target. A Linux x86_64 build of the

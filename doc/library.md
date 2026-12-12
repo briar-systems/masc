@@ -3,7 +3,7 @@
 masc is a library first. Its declared public list is `src/lib/masc.mach`,
 which forwards every module a dependent imports. A dependent imports a module
 by its own path, as `use masc.build;`. Every module not on the list is
-internal and may change without notice. The `masc-lib` artifact of
+internal and may change without notice. The `libmasc` artifact of
 `mach.toml` builds the library, and the `masc` artifact the program.
 
 The builder's frozen surface is `init`, `traits`, `make`, `switch`, `label`,
