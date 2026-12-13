@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.3] - 2026-12-13
+
+### Fixed
+
+- The x86 string rows (`stos`, `movs`, `lods`, `scas`, `cmps`, `ins` and `outs`, with or without a repeat prefix) state that they read and advance their pointer registers, `rdi` and `rsi`. They had stated no implicit register write, so an allocator or checker reading the tables believed a value still sat in `rdi` or `rsi` after the instruction (#799).
+
+### Changed
+
+- The static library's release archive is named `libmasc-<version>-<target>`, after the artifact key `libmasc` (was `masc-lib`). Output paths are unchanged (#796).
+- `gen` reads mach-json 0.2.0 documents through its accessors. Every generated table is unchanged.
+
 ## [0.9.2] - 2026-12-11
 
 ### Fixed
