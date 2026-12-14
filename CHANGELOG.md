@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.4] - 2026-12-14
+
+### Fixed
+
+- An EVEX destination that is read only because a merging opmask governs it is stated as written alone when the opmask is left out or `{z}` zeroes (Intel SDM Vol 1 15.6.1). Destinations that the instruction itself reads, such as the fma, vpternlog, vpermt2 and vpermi2, vpdp* and vfixupimm families, stay read and written. 2683 rows take the new rules, and no encoding changes. The constant-time walk reads each operand's resolved role, so an unmasked `vcvttps2dq zmm1, zmm0` is no longer refused for what `zmm1` held before (#802).
+
 ## [0.9.3] - 2026-12-13
 
 ### Fixed
