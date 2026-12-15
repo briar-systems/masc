@@ -1,0 +1,470 @@
+use masc.codec;
+use masc.core.effect;
+use masc.core.field;
+use masc.core.footprint;
+use masc.core.operand;
+use masc.core.query;
+use masc.core.register;
+use masc.core.row;
+use masc.walk.access.reads_secret;
+use masc.walk.address.relation_sited;
+use masc.walk.memory.everywhere_typed;
+use masc.walk.memory.exact;
+use masc.walk.memory.hold;
+use masc.walk.memory.located;
+use masc.walk.memory.unpublish;
+use masc.walk.model.CONSTANT_BIT;
+use masc.walk.model.EVERY_BIT;
+use masc.walk.model.Held;
+use masc.walk.model.MOVED;
+use masc.walk.model.NO_BANK;
+use masc.walk.model.Point;
+use masc.walk.model.Touch;
+use masc.walk.model.Valued;
+use masc.walk.model.Walk;
+use masc.walk.pointers.wrote;
+use masc.walk.publication.publish;
+use masc.walk.registers.bank_bytes;
+use masc.walk.registers.bank_of;
+use masc.walk.registers.lane_bits;
+use masc.walk.registers.lane_source;
+use masc.walk.registers.low_bits;
+use masc.walk.registers.relation_row;
+use masc.walk.registers.row_bytes;
+use masc.walk.registers.row_index;
+use masc.walk.registers.secret_bytes;
+use A: std.allocator;
+use std.collections.vector;
+use std.math.bits;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+
+# the source of each bit of a register `width` bytes wide that spread `s` writes from a register `from` bytes wide, into
+# `src`: a bit of the register read, a constant, or every input, by count `n` and extension width `bits`, or for a
+# field immr `n` and imms `limit`. false where the spread states no single source of some bit, as a shift or a field
+# past the register's bits, or one this does not read
+fun spread_bits(s: effect.Spread, width: u64, from: u64, n: u64, bits: u64, limit: u64, src: *i64) bool {
+    val total: u64 = width * 8;
+    if (total == 0 || total > 64)                                                                                                            { ret false; }
+    if ((s == effect.ZERO_EXTEND || s == effect.SIGN_EXTEND) && (bits == 0 || bits > total))                                                 { ret false; }
+    if (s >= effect.SHIFT_LEFT && s <= effect.ROTATE_RIGHT && n >= total)                                                                    { ret false; }
+    if ((s == effect.FIELD_U || s == effect.FIELD_S) && (n >= total || limit >= total))                                                      { ret false; }
+    if (s != MOVED && s != effect.SWAP && (s < effect.ZERO_EXTEND || s > effect.ROTATE_RIGHT) && s != effect.FIELD_U && s != effect.FIELD_S) { ret false; }
+    var b: u64 = 0;
+    for (b < total) {
+        var at: i64 = b::i64;
+        if (s == effect.ZERO_EXTEND && b >= bits) { at = CONSTANT_BIT; }
+        or (s == effect.SIGN_EXTEND && b >= bits) { at = (bits - 1)::i64; }
+        or (s == effect.SHIFT_LEFT)               { at = b::i64 - n::i64; }
+        or (s == effect.SHIFT_RIGHT || s == effect.SHIFT_ARITH) {
+            at = (b + n)::i64;
+            if (b + n >= total) {
+                at = CONSTANT_BIT;
+                if (s == effect.SHIFT_ARITH) { at = (total - 1)::i64; }
+            }
+        }
+        or (s == effect.ROTATE_LEFT)  { at = ((b + total - n) % total)::i64; }
+        or (s == effect.ROTATE_RIGHT) { at = ((b + n) % total)::i64; }
+        or (s == effect.SWAP)         { at = ((width - 1 - b / 8) * 8 + b % 8)::i64; }
+        or (s == effect.FIELD_U || s == effect.FIELD_S) {
+            # ubfm and sbfm: bits imms:immr moved to the bottom, or bits imms:0 to regsize - immr, the rest zero or the
+            # field's top bit copied above it
+            var top: u64 = 0;
+            if (limit >= n) {
+                top = limit - n;
+                at  = (n + b)::i64;
+            }
+            or {
+                top = total - n + limit;
+                at  = b::i64 - (total - n)::i64;
+            }
+            if (b > top) {
+                at = CONSTANT_BIT;
+                if (s == effect.FIELD_S) { at = limit::i64; }
+            }
+        }
+        if (at < 0)                         { at = CONSTANT_BIT; }
+        if (at >= 0 && at::u64 >= from * 8) { at = EVERY_BIT; }
+        src[b] = at;
+        b      = b + 1;
+    }
+    ret true;
+}
+
+# the bytes `width` bytes wide that may hold a secret where each bit b is computed from `src[b]`: a bit of the register
+# read, whose bytes `a` names those that may hold a secret, a constant, or every input, any of which may hold one where
+# `any` says so
+fun gathered(src: *i64, width: u64, a: u64, any: bool) u64 {
+    var out: u64 = 0;
+    var b:   u64 = 0;
+    for (b < width * 8) {
+        val at:     i64  = src[b];
+        var secret: bool = false;
+        if (at == EVERY_BIT) { secret = any; }
+        or (at >= 0)         { secret = ((a >> (at::u64 / 8)) & 1) != 0; }
+        if (secret)          { out = out | (1::u64 << (b / 8)); }
+        b = b + 1;
+    }
+    ret out;
+}
+
+# the bytes of a register `width` bytes wide that spread `s` writes from one register `from` bytes wide whose secret
+# bytes `a` names, by count `n`, extension width `bits` and imms `limit`, none where it states no single source of a bit
+fun moved_bytes(s: effect.Spread, width: u64, from: u64, a: u64, n: u64, bits: u64, limit: u64) opt[u64] {
+    var src: [64]i64;
+    if (!spread_bits(s, width, from, n, bits, limit, ?src[0])) { ret opt[u64].none{}; }
+    ret opt[u64].some{gathered(?src[0], width, a, a != 0)};
+}
+
+# bytes `a` of a register combined bit by bit with an immediate `c` by `s`, `width` bytes: a byte the immediate makes a
+# constant, an and's by a zero byte, an or's by a byte of ones or an and with the complement's by a byte of ones, is
+# public, every other the register's own
+fun constant_bytes(s: effect.Spread, width: u64, a: u64, c: u64) u64 {
+    var out: u64 = 0;
+    var k:   u64 = 0;
+    for (k < width && k < 8) {
+        val cb:       u64  = (c >> (k * 8)) & 0xFF;
+        var constant: bool = false;
+        if (s == effect.BIT_AND && cb == 0)                             { constant = true; }
+        if ((s == effect.BIT_OR || s == effect.BIT_ANDN) && cb == 0xFF) { constant = true; }
+        if (!constant && ((a >> k) & 1) != 0)                           { out = out | (1::u64 << k); }
+        k = k + 1;
+    }
+    ret out;
+}
+
+# the bytes of `mask`, `width` bytes, with the bits from `bits` up copies of bit `bits` - 1, as a sign extension leaves
+# them: secret above where the byte holding that bit is
+fun sign_bytes(mask: u64, width: u64, bits: u64) u64 {
+    if (bits == 0 || bits >= width * 8) { ret mask; }
+    val top:  u64 = (bits - 1) / 8;
+    val kept: u64 = mask & low_bits(top + 1);
+    if (((mask >> top) & 1) == 0) { ret kept; }
+    ret kept | (low_bits(width) & ~low_bits(top + 1));
+}
+
+# the bytes of row `row` that may hold a secret under `p`, a register reading zero holding none, none for a row the
+# walk holds whole
+fun lane_value(w: *Walk, p: *Point, row: u32) opt[u64] {
+    if ((w.file.registers[row].flags & register.ZERO) != 0) { ret opt[u64].some{0}; }
+    if (bank_of(w, row) == NO_BANK)                         { ret opt[u64].none{}; }
+    ret opt[u64].some{secret_bytes(w, p, row)};
+}
+
+# the bytes register row `row` covers where the walk may hold it per byte (`lane_bits`), 0 for any other, a register
+# reading zero included
+fun lane_width(w: *Walk, row: u32) u64 {
+    if (bank_of(w, row) != NO_BANK) { ret w.lanes.data[row].width::u64; }
+    ret lane_bits(w, row) / 8;
+}
+
+# the bytes the register a relation writes takes from a register read moved into it whole, `to` and `from` rows of
+# the widths their rows state, none where either is a register the walk holds whole
+fun moved_from(w: *Walk, p: *Point, to: u32, from: u32) opt[u64] {
+    val opt_lane_value: opt[u64] = lane_value(w, p, from);
+    if (sel opt_lane_value.none) { ret opt_lane_value; }
+    val fw: u64 = lane_width(w, from);
+    if (fw == 0) { ret opt[u64].none{}; }
+    ret moved_bytes(MOVED, w.lanes.data[to].width::u64, fw, opt_lane_value.some, 0, 0, 0);
+}
+
+# the bytes of row `to` relation `rel` of `ins` writes that may hold a secret under `p`, where it states each byte:
+# a register moved whole, as an offset adding nothing, a combination with an immediate keeping bytes apart, as an or,
+# an and, a left shift, an insert or an add of zero, and a bytes relation of a register. none for any other
+fun related_bytes(w: *Walk, p: *Point, ins: *codec.Decoded, rel: *effect.Relation, to: u32) opt[u64] {
+    val values: operand.Values          = operand.Values{at: ins.inst.values, len: ins.inst.count};
+    val width:  u64                     = w.lanes.data[to].width::u64;
+    val opt_sc: opt[query.SelfConstant] = query.self_constant(rel, values);
+    if (sel opt_sc.some) {
+        val opt_from:  opt[u32] = row_index(w, query.register_held(values, opt_sc.some.from));
+        val opt_other: opt[u32] = row_index(w, query.register_held(values, opt_sc.some.with));
+        if (sel opt_from.some) {
+            if (sel opt_other.some) {
+                if (opt_from.some == opt_other.some) { ret opt[u64].some{0}; }
+            }
+        }
+    }
+    if (sel rel.holds.offset) {
+        val o: effect.Offset = rel.holds.offset;
+        if (!query.applies(?o, values) || o.constant != 0) { ret opt[u64].none{}; }
+        val opt_from: opt[u32] = lane_source(w, ins, o.from);
+        if (sel opt_from.none) { ret opt[u64].none{}; }
+        if (sel o.by.none)     { ret moved_from(w, p, to, opt_from.some); }
+        val opt_shift: opt[u64] = query.shift_bits(?o, values);
+        if (sel opt_shift.none) { ret opt[u64].none{}; }
+        if (sel o.by.immediate) {
+            val opt_number_held: opt[i64] = query.number_held(values, o.by.immediate);
+            if (sel opt_number_held.none)  { ret opt[u64].none{}; }
+            if (opt_number_held.some != 0) { ret opt[u64].none{}; }
+            ret moved_from(w, p, to, opt_from.some);
+        }
+        # a register added to one reading zero, unshifted and not negated, is moved whole
+        if (sel o.by.held) {
+            if (opt_shift.some != 0 || o.negated || (w.file.registers[opt_from.some].flags & register.ZERO) == 0) { ret opt[u64].none{}; }
+            val opt_added: opt[u32] = row_index(w, query.register_held(values, o.by.held));
+            if (sel opt_added.none) { ret opt[u64].none{}; }
+            ret moved_from(w, p, to, opt_added.some);
+        }
+        ret opt[u64].none{};
+    }
+    if (sel rel.holds.combined) {
+        val c:        effect.Combined = rel.holds.combined;
+        val opt_from: opt[u32]        = lane_source(w, ins, c.from);
+        if (sel opt_from.none) { ret opt[u64].none{}; }
+        val opt_lane_value: opt[u64] = lane_value(w, p, opt_from.some);
+        if (sel opt_lane_value.none) { ret opt_lane_value; }
+        val opt_imm: opt[i64] = query.number_held(values, c.operand);
+        if (sel opt_imm.none) { ret opt[u64].none{}; }
+        var sh: u64 = 0;
+        if (c.shift != field.NO_OPERAND) {
+            val opt_units: opt[i64] = query.number_held(values, c.shift);
+            if (sel opt_units.none) { ret opt[u64].none{}; }
+            if (opt_units.some < 0) { ret opt[u64].none{}; }
+            sh = opt_units.some::u64 * c.step::u64;
+            if (sh >= 64) { ret opt[u64].none{}; }
+        }
+        val k:       u64      = opt_imm.some::u64 << sh;
+        var opt_out: opt[u64] = opt[u64].none{};
+        if (c.by == effect.OR)  { opt_out = opt[u64].some{constant_bytes(effect.BIT_OR, width, opt_lane_value.some, k)}; }
+        or (c.by == effect.AND) { opt_out = opt[u64].some{constant_bytes(effect.BIT_AND, width, opt_lane_value.some, k)}; }
+        or (c.by == effect.SHL) {
+            if (opt_imm.some >= 0) { opt_out = moved_bytes(effect.SHIFT_LEFT, width, lane_width(w, opt_from.some), opt_lane_value.some, opt_imm.some::u64, 0, 0); }
+        }
+        or (c.by == effect.ADD) {
+            if (k == 0) { opt_out = moved_from(w, p, to, opt_from.some); }
+        }
+        or (c.by == effect.SHR || c.by == effect.SAR) {
+            # the low `extend` bits shifted within themselves, the bytes above them as the extension leaves them
+            var span: u64 = lane_width(w, opt_from.some);
+            if (c.extend != 0 && c.extend::u64 / 8 < span) { span = c.extend::u64 / 8; }
+            var s: effect.Spread = effect.SHIFT_RIGHT;
+            if (c.by == effect.SAR)                     { s = effect.SHIFT_ARITH; }
+            if (opt_imm.some >= 0 && c.extend % 8 == 0) { opt_out = moved_bytes(s, span, span, opt_lane_value.some & low_bits(span), opt_imm.some::u64, 0, 0); }
+        }
+        or (c.by == effect.INSERT && c.width != 0 && c.width::u64 + sh <= 64) {
+            # a byte the inserted field covers whole is a constant, every other the register's own
+            var m: u64 = opt_lane_value.some & low_bits(width);
+            var b: u64 = 0;
+            for (b < width) {
+                if (b * 8 >= sh && b * 8 + 8 <= sh + c.width::u64) { m = m & ~(1::u64 << b); }
+                b = b + 1;
+            }
+            opt_out = opt[u64].some{m};
+        }
+        if (sel opt_out.some) { ret opt[u64].some{sign_bytes(opt_out.some, width, c.extend::u64)}; }
+        ret opt_out;
+    }
+    if (sel rel.holds.bytes) {
+        val b: effect.Bytes = rel.holds.bytes;
+        if (b.when != field.NO_OPERAND) {
+            val opt_number_held: opt[i64] = query.number_held(values, b.when);
+            if (sel opt_number_held.none)         { ret opt[u64].none{}; }
+            if (opt_number_held.some != b.equals) { ret opt[u64].none{}; }
+        }
+        if (b.spread == effect.LOAD || b.spread == effect.LOAD_SIGNED) { ret loaded_bytes(w, p, b.spread, width); }
+        if (b.spread == effect.STORE)                                  { ret opt[u64].none{}; }
+        val opt_from: opt[u32] = lane_source(w, ins, b.from);
+        if (sel opt_from.none) { ret opt[u64].none{}; }
+        val opt_lane_value: opt[u64] = lane_value(w, p, opt_from.some);
+        if (sel opt_lane_value.none) { ret opt_lane_value; }
+        val fw: u64 = lane_width(w, opt_from.some);
+        var n:  u64 = b.bits::u64;
+        if (b.count != field.NO_OPERAND) {
+            val opt_held: opt[i64] = query.number_held(values, b.count);
+            if (sel opt_held.none) { ret opt[u64].none{}; }
+            n = opt_held.some::u64;
+        }
+        if (b.spread >= effect.BIT_AND && b.spread <= effect.BIT_ANDN) {
+            if (b.with == field.NO_OPERAND) { ret opt[u64].some{constant_bytes(b.spread, width, opt_lane_value.some & low_bits(width), n)}; }
+            val opt_other: opt[u32] = row_index(w, query.register_held(values, b.with));
+            if (sel opt_other.none) { ret opt[u64].none{}; }
+            val opt_lane_value_some: opt[u64] = lane_value(w, p, opt_other.some);
+            if (sel opt_lane_value_some.none) { ret opt_lane_value_some; }
+            var sh: u64 = 0;
+            if (b.shift != field.NO_OPERAND) {
+                val opt_units: opt[i64] = query.number_held(values, b.shift);
+                if (sel opt_units.none) { ret opt[u64].none{}; }
+                if (opt_units.some < 0) { ret opt[u64].none{}; }
+                sh = opt_units.some::u64 * b.step::u64;
+            }
+            # a register xored with itself, or and with its own complement, is zero whatever it held
+            if ((b.spread == effect.BIT_XOR || b.spread == effect.BIT_ANDN) && opt_other.some == opt_from.some && sh == 0) { ret opt[u64].some{0}; }
+            val opt_shifted: opt[u64] = moved_bytes(effect.SHIFT_LEFT, width, lane_width(w, opt_other.some), opt_lane_value_some.some, sh, 0, 0);
+            val opt_own:     opt[u64] = moved_bytes(MOVED, width, fw, opt_lane_value.some, 0, 0, 0);
+            if (sel opt_shifted.none) { ret opt[u64].none{}; }
+            if (sel opt_own.none)     { ret opt[u64].none{}; }
+            ret opt[u64].some{opt_shifted.some | opt_own.some};
+        }
+        var limit: u64 = 0;
+        if (b.limit != field.NO_OPERAND) {
+            val opt_held: opt[i64] = query.number_held(values, b.limit);
+            if (sel opt_held.none) { ret opt[u64].none{}; }
+            limit = opt_held.some::u64;
+        }
+        ret moved_bytes(b.spread, width, fw, opt_lane_value.some, n, b.bits::u64, limit);
+    }
+    ret opt[u64].none{};
+}
+
+# the bytes of a register `width` bytes wide a load or a signed load writes from the instruction's one memory access
+# that reads, under `p`: each byte of the access as what it reads, the lowest address its lowest, those past it zero or
+# copies of its top byte. none where the instruction makes another access or the walk does not know its length
+fun loaded_bytes(w: *Walk, p: *Point, s: effect.Spread, width: u64) opt[u64] {
+    if (w.touches.len != 1) { ret opt[u64].none{}; }
+    val t: *Touch = ?w.touches.data[0];
+    if (!t.reads || t.writes || t.at.length == 0 || t.at.length > width || t.at.length > 8) { ret opt[u64].none{}; }
+    var out: u64 = 0;
+    var k:   u64 = 0;
+    for (k < t.at.length) {
+        var part: Touch = @t;
+        if (!t.at.indexed && !t.at.within) {
+            part.at.offset = t.at.offset + k::i64;
+            part.at.length = 1;
+        }
+        if (reads_secret(w, p, ?part)) { out = out | (1::u64 << k); }
+        k = k + 1;
+    }
+    if (s == effect.LOAD_SIGNED) { ret opt[u64].some{sign_bytes(out, width, t.at.length * 8)}; }
+    ret opt[u64].some{out};
+}
+
+# a write through register row `row`, which the walk holds whole, of a value that may hold a secret where `secret`
+# says, applied to the banks it shares storage with in `after`, each reached marked in `reached`, read under `p` as
+# `apply` reads a bank
+pub fun reach_banks(w: *Walk, p: *Point, fp: *footprint.Footprint, row: u32, secret: bool, after: *u8, reached: *u64) err[A.Error] {
+    val res_span: res[register.Span, A.Error] = register.overlapping(?w.overlaps, row);
+    if (sel res_span.err) { ret err[A.Error].err{res_span.err}; }
+    var k: u32 = 0;
+    for (k < res_span.ok.count) {
+        val o:    u32 = w.overlaps.rows.data[res_span.ok.first + k];
+        val slot: u32 = bank_of(w, o);
+        k = k + 1;
+        if (slot == NO_BANK) { cnt; }
+        if ((@reached & (1::u64 << slot::u64)) == 0) {
+            @reached = @reached | (1::u64 << slot::u64);
+            var start: u64 = bank_bytes(w, p, slot);
+            if (footprint.kills(fp, register.id_of(?w.file.registers[w.banks.data[slot].top]))) { start = 0; }
+            after[slot] = start::u8;
+        }
+        var bank: u64 = after[slot]::u64;
+        if (footprint.kills(fp, register.id_of(?w.file.registers[o]))) { bank = bank & ~row_bytes(w, o); }
+        if (secret)                                                    { bank = bank | row_bytes(w, o); }
+        after[slot] = bank::u8;
+    }
+    ret err[A.Error].ok{};
+}
+
+# the store through touch `t` a relation states each byte of applied to `p`: each run of bytes that may hold a secret
+# held, each other run made public where the walk places it exactly, and every byte written where it places the
+# store exactly in the frame. a store placed nowhere holding a secret byte may put it anywhere a statement types
+# secret, as any such store does
+pub fun store_bytes(w: *Walk, p: *Point, t: *Touch) err[A.Error] {
+    val opt_stored: opt[u64] = stored_bytes(w, t);
+    if (sel opt_stored.none) { ret err[A.Error].ok{}; }
+    val bytes:     u64          = opt_stored.some;
+    val err_wrote: err[A.Error] = wrote(w, p, t);
+    if (sel err_wrote.err) { ret err_wrote; }
+    if (bytes != 0 && !located(?t.at)) {
+        unpublish(w, p, ?t.at);
+        everywhere_typed(w, p);
+        ret err[A.Error].ok{};
+    }
+    # an access placed only within a range, or off an index, holds its every byte as one
+    if (t.at.indexed || t.at.within) {
+        if (bytes != 0) {
+            unpublish(w, p, ?t.at);
+            ret hold(w, p, t.at);
+        }
+        ret err[A.Error].ok{};
+    }
+    var from: u64 = 0;
+    for (from < t.at.length) {
+        val secret: bool = ((bytes >> from) & 1) != 0;
+        var to:     u64  = from + 1;
+        for (to < t.at.length && (((bytes >> to) & 1) != 0) == secret) { to = to + 1; }
+        var part: Held = t.at;
+        part.offset = t.at.offset + from::i64;
+        part.length = to - from;
+        if (secret) {
+            unpublish(w, p, ?part);
+            val err_held: err[A.Error] = hold(w, p, part);
+            if (sel err_held.err) { ret err_held; }
+        }
+        or (exact(?part)) {
+            val err_made: err[A.Error] = publish(p, part);
+            if (sel err_made.err) { ret err_made; }
+        }
+        from = to;
+    }
+    ret err[A.Error].ok{};
+}
+
+# the registers `ins` writes by a relation stating each byte into `w.valued`, with what they take under `p`, and what
+# its store relation stores into `w.storing`
+pub fun spreads(w: *Walk, p: *Point, ins: *codec.Decoded) err[A.Error] {
+    vector.truncate[Valued](?w.valued, 0);
+    w.storing = opt[u64].none{};
+    val e: *effect.Effect = ins.inst.row.effect;
+    if (e == nil || w.banks.len == 0) { ret err[A.Error].ok{}; }
+    var i: u32 = 0;
+    for (i < e.relations.len) {
+        val rel: *effect.Relation = ?e.relations.at[i];
+        i = i + 1;
+        if (relation_sited(w, rel)) { cnt; }
+        if (sel rel.holds.bytes) {
+            val b: effect.Bytes = rel.holds.bytes;
+            if (b.spread == effect.STORE) {
+                val opt_from: opt[u32] = lane_source(w, ins, b.from);
+                if (sel opt_from.none) { cnt; }
+                val opt_lane_value: opt[u64] = lane_value(w, p, opt_from.some);
+                if (sel opt_lane_value.none) { cnt; }
+                w.storing = opt[u64].some{opt_lane_value.some & low_bits(lane_width(w, opt_from.some))};
+                cnt;
+            }
+        }
+        val opt_relation_row: opt[u32] = relation_row(w, ins, rel);
+        if (sel opt_relation_row.none)                    { cnt; }
+        if (bank_of(w, opt_relation_row.some) == NO_BANK) { cnt; }
+        val opt_related_bytes: opt[u64] = related_bytes(w, p, ins, rel, opt_relation_row.some);
+        if (sel opt_related_bytes.none) { cnt; }
+        val res_valued: res[usize, A.Error] = vector.push[Valued](?w.valued, Valued{row: opt_relation_row.some, bytes: opt_related_bytes.some & low_bits(w.lanes.data[opt_relation_row.some].width::u64)});
+        if (sel res_valued.err) { ret err[A.Error].err{res_valued.err}; }
+    }
+    ret err[A.Error].ok{};
+}
+
+# whether a register the instruction walked writes takes the bytes `w.valued` holds for it, and those bytes
+pub fun valued_of(w: *Walk, row: u32) opt[u64] {
+    var k: usize = 0;
+    for (k < w.valued.len) {
+        if (w.valued.data[k].row == row) { ret opt[u64].some{w.valued.data[k].bytes}; }
+        k = k + 1;
+    }
+    ret opt[u64].none{};
+}
+
+# whether the one store of the instruction walked writes through touch `t` by a relation stating each byte
+pub fun storing(w: *Walk, t: *Touch) bool {
+    val opt_stored: opt[u64] = stored_bytes(w, t);
+    ret sel opt_stored.some;
+}
+
+# the bytes the one store of the instruction walked writes through touch `t` that may hold a secret, by its store
+# relation, none where no relation states the store, it makes another write, or the walk does not know its length
+pub fun stored_bytes(w: *Walk, t: *Touch) opt[u64] {
+    if (sel w.storing.none)                                          { ret opt[u64].none{}; }
+    if (!t.writes || t.reads || t.at.length == 0 || t.at.length > 8) { ret opt[u64].none{}; }
+    var writes: usize = 0;
+    var k:      usize = 0;
+    for (k < w.touches.len) {
+        if (w.touches.data[k].writes) { writes = writes + 1; }
+        k = k + 1;
+    }
+    if (writes != 1) { ret opt[u64].none{}; }
+    ret opt[u64].some{w.storing.some & low_bits(t.at.length)};
+}

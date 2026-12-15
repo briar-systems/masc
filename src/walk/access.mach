@@ -1,0 +1,235 @@
+use masc.codec;
+use masc.core.ct;
+use masc.core.effect;
+use masc.core.field;
+use masc.core.footprint;
+use masc.core.index;
+use masc.core.operand;
+use masc.core.row;
+use masc.walk.address.access_bytes;
+use masc.walk.address.placed;
+use masc.walk.api.Access;
+use masc.walk.api.Accessor;
+use masc.walk.api.Seed;
+use masc.walk.memory.in_frame;
+use masc.walk.memory.made_public;
+use masc.walk.memory.secret_at;
+use masc.walk.memory.span;
+use masc.walk.model.NO_ACCESS;
+use masc.walk.model.NO_POINT;
+use masc.walk.model.Point;
+use masc.walk.model.Touch;
+use masc.walk.model.UNPLACED;
+use masc.walk.model.Walk;
+use masc.walk.pointers.inlined;
+use masc.walk.pointers.names_touch;
+use masc.walk.pointers.pinned;
+use masc.walk.pointers.take_seed;
+use masc.walk.pointers.unwritten;
+use masc.walk.points.bit_of;
+use masc.walk.points.failed;
+use masc.walk.registers.names_secret;
+use masc.walk.registers.popped_secret;
+use masc.walk.storage.framed_held;
+use A: std.allocator;
+use std.collections.vector;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+
+# the bytes the access of memory operand `o` holding address `m` covers, its width of one value, 0 when the walk does
+# not know them: a width the operand does not state, more than one value, or an element broadcast from part of it
+fun operand_bytes(o: *operand.Operand, m: operand.Address) u64 {
+    if (o.width == 0 || o.quantity != operand.ONE || m.broadcast != 0) { ret 0; }
+    ret (o.width::u64 + 7) / 8;
+}
+
+# the refusal of a secret in what decides an access's count `count` under `p`: the register at its row, its operand or
+# the value it pops, naming the operand when one decides it. none for a count nothing the instruction reads decides
+fun count_secret(w: *Walk, p: *Point, ins: *codec.Decoded, count: effect.Count) opt[ct.Refusal] {
+    var secret: bool = false;
+    var op:     u8   = field.NO_OPERAND;
+    if (sel count.register) { secret = bit_of(p.taint.data, count.register); }
+    or (sel count.operand) {
+        op     = count.operand;
+        secret = names_secret(w, p, ins, op);
+    }
+    or (sel count.popped) { secret = popped_secret(p, count.popped + 1); }
+    if (!secret)          { ret opt[ct.Refusal].none{}; }
+    ret opt[ct.Refusal].some{ct.refusal(ct.MEMORY, op)};
+}
+
+# the refusal of a secret in the index `x` of an access adds to its address under `p`: the register at its row or its
+# operand, naming the operand when one holds it. none for no index, or one of no form the walk knows, which it places
+# nowhere
+fun index_secret(w: *Walk, p: *Point, ins: *codec.Decoded, x: *effect.Index) opt[ct.Refusal] {
+    if (sel x.register) {
+        if (x.register.at != effect.NO_ROW && bit_of(p.taint.data, x.register.at)) { ret opt[ct.Refusal].some{ct.refusal(ct.MEMORY, field.NO_OPERAND)}; }
+    }
+    if (sel x.operand) {
+        val op: u8 = x.operand.at::u8;
+        if (names_secret(w, p, ins, op)) { ret opt[ct.Refusal].some{ct.refusal(ct.MEMORY, op)}; }
+    }
+    ret opt[ct.Refusal].none{};
+}
+
+fun found(r: ct.Refusal) res[opt[ct.Refusal], A.Error] {
+    ret res[opt[ct.Refusal], A.Error].ok{opt[ct.Refusal].some{r}};
+}
+
+# touch `t` of the instruction walked, `bytes` wide, placed in the frame range a within seed naming it states, known only
+# to lie within it, or exactly there when the range is no longer than what it touches, in place of where its address
+# places it. in code of a typed stream, whose touches the walk places nowhere of its own, one of no known width, one an
+# index moves or one wider than the range stays where it was
+fun take_within(w: *Walk, t: *Touch, bytes: u64, indexed: bool) {
+    var i: u32 = w.stated.data[w.at];
+    for (i != NO_POINT) {
+        val sd: Seed = w.secrets.at[i];
+        if (sel sd.within) {
+            var a:     Access = Access{at: sd.within.at, access: sd.within.access, secret: false};
+            var reach: u64    = t.at.length;
+            if (w.stream != nil) { reach = bytes; }
+            val fits: bool = w.stream == nil || (bytes != 0 && !indexed && bytes <= sd.within.length);
+            if (names_touch(w, ?a, t) && fits) {
+                val whole: bool = reach != 0 && reach >= sd.within.length;
+                t.at        = framed_held(w, sd.within.origin, sd.within.offset, sd.within.length);
+                t.at.within = !whole;
+                t.rebased   = 0;
+                t.ranged    = true;
+            }
+        }
+        i = w.sowing.data[i];
+    }
+}
+
+# touch `t` of the instruction walked, where it is an inline block's, taken as placed nowhere when the walk places it in
+# the frame other than below the stack pointer's value on entry, at an offset and of a length it knows, every byte its
+# span reaches below it where it is off the aligned origin: the block may
+# form an address past the function's own frame into its caller's, which the function was never handed, so what it
+# reads there holds a secret and a secret it stores there is refused (`unstated`), as of memory nothing states
+fun confine(w: *Walk, t: *Touch) {
+    if (!in_frame(w, ?t.at) || !inlined(w, w.at))                                      { ret; }
+    if (!t.at.indexed && !t.at.within && t.at.length != 0 && span(w, ?t.at).high <= 0) { ret; }
+    t.at      = UNPLACED;
+    t.rebased = 0;
+}
+
+# whether each access seed and within seed at the instruction walked names one of its touches, placed or not
+pub fun accessed(w: *Walk) bool {
+    var i: u32 = w.stated.data[w.at];
+    for (i != NO_POINT) {
+        val sd: Seed = w.secrets.at[i];
+        if (sel sd.access || sel sd.within) {
+            var a: Access = Access{at: 0, access: Accessor.index{NO_ACCESS}, secret: false};
+            if (sel sd.access) { a = sd.access; }
+            if (sel sd.within) { a = Access{at: sd.within.at, access: sd.within.access, secret: false}; }
+            var found: bool  = false;
+            var k:     usize = 0;
+            for (k < w.touches.len) {
+                if (names_touch(w, ?a, ?w.touches.data[k])) { found = true; }
+                k = k + 1;
+            }
+            if (!found) { ret false; }
+        }
+        i = w.sowing.data[i];
+    }
+    ret true;
+}
+
+# whether touch `t` reads what may hold a secret under `p`: what the extents say for one the walk places, whatever its
+# seed states, else what its access seed states, else a secret but where a declassify point made it public
+pub fun reads_secret(w: *Walk, p: *Point, t: *Touch) bool {
+    if (!t.reads) { ret false; }
+    if (pinned(w, ?t.at)) {
+        if (secret_at(w, p, ?t.at)) { ret true; }
+        ret in_frame(w, ?t.at) && unwritten(w, p, t);
+    }
+    if (t.seeded) { ret t.secret; }
+    ret !made_public(p, ?t.at);
+}
+
+# whether a relation of `ins` takes memory operand `op` as the address it writes, as lea's, which forms the address and
+# accesses nothing there
+fun forms_only(ins: *codec.Decoded, op: u8) bool {
+    val e: *effect.Effect = ins.inst.row.effect;
+    if (e == nil) { ret false; }
+    var i: u32 = 0;
+    for (i < e.relations.len) {
+        val h: effect.Holds = e.relations.at[i].holds;
+        if (sel h.offset) {
+            val from: effect.Source = h.offset.from;
+            if (sel from.base) {
+                if (from.base == op) { ret true; }
+            }
+        }
+        or (sel h.formed) {
+            if (h.formed == op) { ret true; }
+        }
+        i = i + 1;
+    }
+    ret false;
+}
+
+# the memory accesses of `ins` gathered into `w.touches`: each its footprint states, then each memory operand none of
+# them names and no relation takes as the address it forms, as lea's. a secret in what forms an address or a value
+# popped as one, or in what decides its count of elements, is refused, a lea's included
+pub fun touches(w: *Walk, p: *Point, ins: *codec.Decoded, fp: *footprint.Footprint) res[opt[ct.Refusal], A.Error] {
+    vector.truncate[Touch](?w.touches, 0);
+    val r: *operand.Operand = ins.inst.row.operands.at;
+    var i: u32              = 0;
+    for (i < fp.memory.len) {
+        val acc:  *effect.Access = ?fp.memory.at[i];
+        var role: operand.Role   = acc.role;
+        if (role == operand.NONE && acc.operand != field.NO_OPERAND && acc.operand::u32 < ins.inst.count) { role = fp.roles.at[acc.operand]; }
+        var t:      Touch = Touch{reads: (role & operand.READ) != 0, writes: (role & operand.WRITE) != 0, operand: field.NO_OPERAND, at: UNPLACED, row: effect.NO_ROW, rebased: 0, named: acc.operand, index: i, seeded: false, secret: false, ranged: false};
+        val length: u64   = access_bytes(w, p, ins, acc);
+        placed(w, p, ins, acc.operand, acc.base, acc.forming, acc.offset, length, !sel acc.index.none, ?t);
+        take_seed(w, p, ?t);
+        take_within(w, ?t, length, !sel acc.index.none);
+        confine(w, ?t);
+        val opt_indexed: opt[ct.Refusal] = index_secret(w, p, ins, ?acc.index);
+        if (sel opt_indexed.some)                                                      { ret found(opt_indexed.some); }
+        if (names_secret(w, p, ins, acc.operand))                                      { ret found(ct.refusal(ct.MEMORY, acc.operand)); }
+        if (acc.base != effect.NO_ROW && bit_of(p.taint.data, acc.base))               { ret found(ct.refusal(ct.MEMORY, field.NO_OPERAND)); }
+        if (acc.governor != field.NO_OPERAND && names_secret(w, p, ins, acc.governor)) { ret found(ct.refusal(ct.MEMORY, acc.governor)); }
+        if (popped_secret(p, acc.pop))                                                 { ret found(ct.refusal(ct.MEMORY, field.NO_OPERAND)); }
+        val opt_counted: opt[ct.Refusal] = count_secret(w, p, ins, acc.width.count);
+        if (sel opt_counted.some) { ret found(opt_counted.some); }
+        var k: u32 = 0;
+        for (k < ins.inst.count && k < 32) {
+            if ((acc.forming & (1::u32 << k)) != 0 && names_secret(w, p, ins, k::u8)) { ret found(ct.refusal(ct.MEMORY, k::u8)); }
+            k = k + 1;
+        }
+        val res_pushed: res[usize, A.Error] = vector.push[Touch](?w.touches, t);
+        if (sel res_pushed.err) { ret failed[opt[ct.Refusal]](res_pushed.err); }
+        i = i + 1;
+    }
+    var op: u32 = 0;
+    for (op < ins.inst.count) {
+        val v: operand.Value = ins.inst.values[op];
+        if (sel v.memory) {
+            var stated: bool = false;
+            var k:      u32  = 0;
+            for (k < fp.memory.len) {
+                if (fp.memory.at[k].operand::u32 == op) { stated = true; }
+                k = k + 1;
+            }
+            if (names_secret(w, p, ins, op::u8)) { ret found(ct.refusal(ct.MEMORY, op::u8)); }
+            if (!stated && !forms_only(ins, op::u8)) {
+                val role: operand.Role = fp.roles.at[op];
+                var t:    Touch        = Touch{reads: (role & operand.READ) != 0, writes: (role & operand.WRITE) != 0, operand: field.NO_OPERAND, at: UNPLACED, row: effect.NO_ROW, rebased: 0, named: op::u8, index: NO_ACCESS, seeded: false, secret: false, ranged: false};
+                placed(w, p, ins, op::u8, effect.NO_ROW, 0, 0, operand_bytes(?r[op], v.memory), false, ?t);
+                take_seed(w, p, ?t);
+                take_within(w, ?t, operand_bytes(?r[op], v.memory), false);
+                confine(w, ?t);
+                val res_pushed: res[usize, A.Error] = vector.push[Touch](?w.touches, t);
+                if (sel res_pushed.err) { ret failed[opt[ct.Refusal]](res_pushed.err); }
+            }
+        }
+        op = op + 1;
+    }
+    ret res[opt[ct.Refusal], A.Error].ok{opt[ct.Refusal].none{}};
+}

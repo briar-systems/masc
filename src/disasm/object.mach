@@ -1,0 +1,294 @@
+use core_syntax: masc.core.syntax;
+use masc.disasm.api.ENTRY;
+use masc.disasm.api.MAPPED;
+use masc.disasm.api.MEMORY;
+use masc.disasm.api.NAMELESS;
+use masc.disasm.api.UNTAKEN;
+use masc.disasm.model.Aimed;
+use masc.disasm.model.Bound;
+use masc.disasm.model.Disasm;
+use masc.disasm.model.Label;
+use masc.disasm.model.Mapped;
+use masc.disasm.model.Site;
+use masc.disasm.output.held;
+use masc.disasm.output.refused;
+use masc.disasm.output.whole;
+use spell: masc.syntax.name;
+use mink.base.fail;
+use mink.base.intern;
+use mink.base.store;
+use mink.base.table;
+use mink.format.registry;
+use mink_object: mink.model.object;
+use mink.model.symbol;
+use mink.reloc.engine;
+use mink_row: mink.reloc.row;
+use std.collections.vector;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_len;
+use std.types.view.View;
+use std.types.view.view;
+
+pub fun by_place(x: *Label, y: *Label) i64 {
+    if (x.section != y.section) {
+        if (x.section < y.section) { ret -1; }
+        ret 1;
+    }
+    if (x.offset != y.offset) {
+        if (x.offset < y.offset) { ret -1; }
+        ret 1;
+    }
+    if (x.handle < y.handle) { ret -1; }
+    if (x.handle > y.handle) { ret 1; }
+    ret 0;
+}
+
+pub fun by_mark(x: *Mapped, y: *Mapped) i64 {
+    if (x.section != y.section) {
+        if (x.section < y.section) { ret -1; }
+        ret 1;
+    }
+    if (x.offset < y.offset) { ret -1; }
+    if (x.offset > y.offset) { ret 1; }
+    ret 0;
+}
+
+# whether `name` starts with `stem`, and with `exact` is it
+pub fun stems(name: View, stem: str, exact: bool) bool {
+    val n: usize = str_len(stem);
+    if (n == 0 || name.len < n || (exact && name.len != n)) { ret false; }
+    var i: usize = 0;
+    for (i < n) {
+        if (name.data[i] != stem[i]) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# whether symbol `sym` is a mapping symbol the text's assembler writes: a placed local of no type named by the code stem,
+# followed by anything when the code mark names the view, or by the data stem
+pub fun mapping_symbol(d: *Disasm, sym: *mink_object.Symbol) bool {
+    if (sel d.mapping.none)                                                                { ret false; }
+    if (sym.binding != ?symbol.LOCAL || sym.kind != ?symbol.NOTYPE || !sel sym.def.placed) { ret false; }
+    val name: View = name_of(d, sym.name);
+    ret marks_code(d, name) || stems(name, d.mapping.some.data, true);
+}
+
+# whether `name` is spelled as a code mark: the code stem, followed by anything when the code mark names the view
+pub fun marks_code(d: *Disasm, name: View) bool {
+    if (sel d.mapping.none) { ret false; }
+    ret stems(name, d.mapping.some.code, !d.mapping.some.per_view);
+}
+
+pub fun by_site(x: *Site, y: *Site) i64 {
+    if (x.section != y.section) {
+        if (x.section < y.section) { ret -1; }
+        ret 1;
+    }
+    if (x.offset != y.offset) {
+        if (x.offset < y.offset) { ret -1; }
+        ret 1;
+    }
+    if (x.reloc < y.reloc) { ret -1; }
+    if (x.reloc > y.reloc) { ret 1; }
+    ret 0;
+}
+
+pub fun by_kind(x: *Bound, y: *Bound) i64 {
+    val p: u64 = x.kind:~u64;
+    val q: u64 = y.kind:~u64;
+    if (p < q)             { ret -1; }
+    if (p > q)             { ret 1; }
+    if (x.fixup < y.fixup) { ret -1; }
+    if (x.fixup > y.fixup) { ret 1; }
+    ret 0;
+}
+
+pub fun section_of(d: *Disasm, i: u32) *mink_object.Section {
+    ret table.at[mink_object.Section](?d.o.sections, table.nth[mink_object.Section](i::usize));
+}
+
+pub fun symbol_of(d: *Disasm, i: u32) *mink_object.Symbol {
+    ret table.at[mink_object.Symbol](?d.o.symbols, table.nth[mink_object.Symbol](i::usize));
+}
+
+pub fun reloc_of(d: *Disasm, site: *Site) *mink_object.Reloc {
+    ret table.at[mink_object.Reloc](?d.o.relocs, table.nth[mink_object.Reloc](site.reloc::usize));
+}
+
+pub fun name_of(d: *Disasm, id: table.Id[intern.Name]) View {
+    ret mink_object.name_of(d.o, id);
+}
+
+# the bytes section `i` holds, as the builder encodes them once `clear_fields` has made them
+pub fun contents(d: *Disasm, i: u32) store.Bytes {
+    val own: store.Bytes = mink_object.bytes(d.o, ?section_of(d, i).contents);
+    if (i::usize >= d.starts.len || own.len == 0) { ret own; }
+    ret store.Bytes{data: ?d.cleared.data[d.starts.data[i::usize]], len: own.len};
+}
+
+# every section's bytes copied with the field of each relocation whose row holds its addend in the bytes cleared, as
+# the builder encodes a relocated field before the format writes the addend into it, so a field reads back as the
+# builder writes it whatever addend the relocation states. a relocation of no row leaves its bytes as they are
+pub fun clear_fields(d: *Disasm) err[fail.Fail] {
+    val count: usize = table.count[mink_object.Section](?d.o.sections)::usize;
+    var total: usize = 0;
+    var i:     usize = 0;
+    for (i < count) {
+        total = total + mink_object.bytes(d.o, ?table.at[mink_object.Section](?d.o.sections, table.nth[mink_object.Section](i)).contents).len;
+        i     = i + 1;
+    }
+    if (!held(vector.reserve[u8](?d.cleared, total + 1)) || !held(vector.reserve[usize](?d.starts, count))) { ret whole(MEMORY); }
+    i = 0;
+    for (i < count) {
+        val own: store.Bytes = mink_object.bytes(d.o, ?table.at[mink_object.Section](?d.o.sections, table.nth[mink_object.Section](i)).contents);
+        vector.push[usize](?d.starts, d.cleared.len);
+        var k: usize = 0;
+        for (k < own.len) {
+            vector.push[u8](?d.cleared, own.data[k]);
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    if (sel d.relocs.err) { ret err[fail.Fail].ok{}; }
+    var rows: registry.Relocations = d.relocs.ok;
+    var j:    usize                = 0;
+    for (j < d.sites.len) {
+        val site: *Site              = ?d.sites.data[j];
+        val r:    *mink_object.Reloc = reloc_of(d, site);
+        j = j + 1;
+        val own: store.Bytes = mink_object.bytes(d.o, ?section_of(d, site.section).contents);
+        if (own.len == 0) { cnt; }
+        val res_targeting: res[*mink_row.Row, fail.Fail] = mink_row.targeting(rows.rows, r.kind, sel r.minus.some);
+        if (sel res_targeting.err)                                                       { cnt; }
+        if (!(sel res_targeting.ok.addend.field) && !(sel res_targeting.ok.addend.held)) { cnt; }
+        var at: engine.Site = engine.Site{section: "section", data: ?d.cleared.data[d.starts.data[site.section::usize]], size: own.len::u64, offset: site.offset, order: d.o.target.arch.order};
+        # a field that holds nothing is the builder's zero, which is the addend the row's bias stands for
+        val err_put: err[fail.Fail] = engine.put_addend(res_targeting.ok, ?at, res_targeting.ok.bias);
+    }
+    ret err[fail.Fail].ok{};
+}
+
+# the size of section `i`, its zero fill or its bytes
+pub fun size_of(d: *Disasm, i: u32) u64 {
+    val sec: *mink_object.Section = section_of(d, i);
+    if (sel sec.contents.zero) { ret sec.contents.zero; }
+    ret mink_object.bytes(d.o, ?sec.contents).len::u64;
+}
+
+pub fun is_kind(k: *symbol.Kind, caps: symbol.Caps) bool {
+    ret (k.caps & caps) != 0;
+}
+
+# the stem followed by `number` in decimal, written to `to`, answering how long it is
+pub fun stemmed(stem: str, number: u32, to: *u8) usize {
+    var lead: usize = 0;
+    for (stem[lead] != 0) {
+        to[lead] = stem[lead];
+        lead     = lead + 1;
+    }
+    var digits: [10]u8;
+    var count:  usize = 0;
+    var left:   u32   = number;
+    for {
+        digits[count] = '0' + (left % 10)::u8;
+        count         = count + 1;
+        left          = left / 10;
+        if (left == 0) { brk; }
+    }
+    var k: usize = 0;
+    for (k < count) {
+        to[lead + k] = digits[count - 1 - k];
+        k            = k + 1;
+    }
+    ret lead + count;
+}
+
+# the spelling of handle `id`: an object symbol's name, or an anchor's stem and number
+pub fun named(context: ptr, id: u32) View {
+    val d: *Disasm = context::*Disasm;
+    if (id <= d.count) {
+        if (d.folded.len >= id::usize && d.folded.data[id::usize - 1] != 0) { ret name_of(d, symbol_of(d, d.folded.data[id::usize - 1] - 1).name); }
+        ret name_of(d, symbol_of(d, id - 1).name);
+    }
+    val number: u32 = d.anchors.data[(id - d.count - 1)::usize].handle;
+    ret view(?d.scratch[0], stemmed(d.dialect.temporary, number, ?d.scratch[0]));
+}
+
+pub fun same_view(a: View, b: View) bool {
+    if (a.len != b.len) { ret false; }
+    var i: usize = 0;
+    for (i < a.len) {
+        if (a.data[i] != b.data[i]) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# a name the statement being verified prints, resolved to its handle. a bare `.` or numbered label's reference is no
+# name it prints, which spells such a name in quotes
+pub fun resolved(context: ptr, name: View, spelling: core_syntax.Spelling) res[core_syntax.Resolved, str] {
+    val d: *Disasm = context::*Disasm;
+    if (sel spelling.bare && spell.reserved(name)) { ret res[core_syntax.Resolved, str].err{UNTAKEN}; }
+    var i: u32 = 0;
+    for (i < d.names) {
+        if (same_view(named(context, d.named[i]), name)) { ret res[core_syntax.Resolved, str].ok{core_syntax.Resolved.symbol{d.named[i]}}; }
+        i = i + 1;
+    }
+    ret res[core_syntax.Resolved, str].err{UNTAKEN};
+}
+
+# the anchor at `offset` of section `section`, a binary search of the anchors
+pub fun anchor_at(d: *Disasm, section: u32, offset: u64) opt[u32] {
+    var want: Label = Label{section: section, offset: offset, handle: 0};
+    var lo:   usize = 0;
+    var hi:   usize = d.anchors.len;
+    for (lo < hi) {
+        val mid: usize = lo + (hi - lo) / 2;
+        var at:  Label = d.anchors.data[mid];
+        at.handle = 0;
+        if (by_place(?at, ?want) < 0) { lo = mid + 1; }
+        or                            { hi = mid; }
+    }
+    if (lo >= d.anchors.len || d.anchors.data[lo].section != section || d.anchors.data[lo].offset != offset) { ret opt[u32].none{}; }
+    ret opt[u32].some{d.count + 1 + lo::u32};
+}
+
+# the place a reference to a section symbol plus `addend` is anchored at: the addend's own offset when it lies in the
+# section, else the section's start
+pub fun anchored(d: *Disasm, section: u32, addend: i64) u64 {
+    if (addend >= 0 && addend:~u64 <= size_of(d, section)) { ret addend:~u64; }
+    ret 0;
+}
+
+# what relocation `r` refers to as the text names it, none for a marker
+pub fun aim(d: *Disasm, r: *mink_object.Reloc, site: *Site) res[opt[Aimed], fail.Fail] {
+    if (sel r.target.entry)   { ret res[opt[Aimed], fail.Fail].err{refused(ENTRY, site.section, site.offset)}; }
+    if (!sel r.target.symbol) { ret res[opt[Aimed], fail.Fail].ok{opt[Aimed].none{}}; }
+    var index: u32 = r.target.symbol.index;
+    # a restated literal's leader is named by the label at its place, which reads back to the same entry
+    if (index::usize < d.stands.len && d.stands.data[index::usize] != 0) { index = d.stands.data[index::usize] - 1; }
+    val sym: *mink_object.Symbol = symbol_of(d, index);
+    if (mapping_symbol(d, sym)) { ret res[opt[Aimed], fail.Fail].err{refused(MAPPED, site.section, site.offset)}; }
+    if (sel sym.def.placed) {
+        val p: mink_object.Place = sym.def.placed;
+        if (is_kind(sym.kind, symbol.SECTION)) {
+            val at:            u64      = anchored(d, p.section.index, r.addend);
+            val opt_anchor_at: opt[u32] = anchor_at(d, p.section.index, at);
+            if (sel opt_anchor_at.some) { ret res[opt[Aimed], fail.Fail].ok{opt[Aimed].some{Aimed{handle: opt_anchor_at.some, addend: r.addend - at:~i64}}}; }
+        }
+        if (name_of(d, sym.name).len == 0) {
+            val opt_anchor_at: opt[u32] = anchor_at(d, p.section.index, p.offset);
+            if (sel opt_anchor_at.some) { ret res[opt[Aimed], fail.Fail].ok{opt[Aimed].some{Aimed{handle: opt_anchor_at.some, addend: r.addend}}}; }
+        }
+    }
+    if (name_of(d, sym.name).len == 0) { ret res[opt[Aimed], fail.Fail].err{refused(NAMELESS, site.section, site.offset)}; }
+    ret res[opt[Aimed], fail.Fail].ok{opt[Aimed].some{Aimed{handle: index + 1, addend: r.addend}}};
+}

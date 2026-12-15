@@ -1,0 +1,662 @@
+use build_encode: masc.build.encode;
+use build_layout: masc.build.layout;
+use masc_codec:   masc.codec;
+use cmp:          masc.core.compress;
+use masc.core.diagnostic;
+use masc.core.field;
+use core_fixup: masc.core.fixup;
+use masc.core.inst;
+use masc.core.mode;
+use masc.core.operand;
+use masc.core.relax;
+use masc.core.row;
+use core_syntax: masc.core.syntax;
+use masc.disasm.api.DIFFERENCE;
+use masc.disasm.api.FOLDED;
+use masc.disasm.api.UNROWED;
+use masc.disasm.fixups.binds;
+use masc.disasm.fixups.fixup_for;
+use masc.disasm.fixups.holds_symbol;
+use masc.disasm.fixups.kind_of;
+use masc.disasm.fixups.stated_as;
+use masc.disasm.fixups.symbolic;
+use masc.disasm.fixups.written_as;
+use masc.disasm.fixups.written_kind;
+use masc.disasm.model.ALL_STATED;
+use masc.disasm.model.Aimed;
+use masc.disasm.model.Disasm;
+use masc.disasm.model.IMPLIED_BYTES;
+use masc.disasm.model.IMPLIED_FIXUPS;
+use masc.disasm.model.Label;
+use masc.disasm.model.NONE_STATED;
+use masc.disasm.model.PROBE;
+use masc.disasm.model.Probed;
+use masc.disasm.model.Site;
+use masc.disasm.model.Step;
+use masc.disasm.object.aim;
+use masc.disasm.object.by_site;
+use masc.disasm.object.named;
+use masc.disasm.object.reloc_of;
+use masc.disasm.object.symbol_of;
+use masc.disasm.output.held;
+use masc.disasm.output.put;
+use masc.disasm.output.put_char;
+use masc.disasm.output.put_signed;
+use masc.disasm.output.put_symbol;
+use masc.disasm.output.put_unsigned;
+use masc.disasm.output.refusal;
+use masc.syntax.parse;
+use mink.base.fail;
+use mink.format.registry;
+use mink_object: mink.model.object;
+use mink.model.symbol;
+use mink_row: mink.reloc.row;
+use A:        std.allocator;
+use std.collections.vector;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+
+# where the field operand `k` of `ins` is relocated when its symbol states fixup kind `stated`, NO_FIXUP for none,
+# none when it holds no symbol there. a stated kind may move it, as x86's `@TLSCALL` marks the instruction's start
+fun probe(d: *Disasm, ins: *inst.Inst, k: u32, stated: operand.FixupKind) opt[Probed] {
+    val desc: *operand.Operand = ?ins.row.operands.at[k];
+    if (operand.default_fixup(desc) == operand.NO_FIXUP) { ret opt[Probed].none{}; }
+    var values: [operand.MAX_OPERANDS]operand.Value;
+    var i:      u32 = 0;
+    for (i < ins.count) {
+        values[i] = ins.values[i];
+        i         = i + 1;
+    }
+    values[k] = symbolic(values[k], operand.Symbol{id: PROBE, addend: 0, fixup: stated});
+    var tried: inst.Inst = inst.Inst{row: ins.row, values: ?values[0], count: ins.count, form: ins.form};
+    vector.truncate[u8](?d.bytes, 0);
+    vector.truncate[field.Fixup](?d.fixups, 0);
+    val res_done: res[usize, field.Refusal] = masc_codec.encode(d.s.codec, d.v, ?tried, ?d.bytes, ?d.fixups);
+    if (sel res_done.err) { ret opt[Probed].none{}; }
+    var hits: u32    = 0;
+    var got:  Probed = Probed{offset: 0, kind: operand.NO_FIXUP};
+    var f:    usize  = 0;
+    for (f < d.fixups.len) {
+        if (d.fixups.data[f].operand == k::u8) {
+            hits = hits + 1;
+            got  = Probed{offset: d.fixups.data[f].offset, kind: d.fixups.data[f].kind};
+        }
+        f = f + 1;
+    }
+    if (hits != 1) { ret opt[Probed].none{}; }
+    ret opt[Probed].some{got};
+}
+
+# whether `ins` encodes to `bytes` and `fixups`, which hold `n` and `m`
+pub fun encodes_as(d: *Disasm, ins: *inst.Inst, bytes: *u8, n: usize, fixups: *field.Fixup, m: usize) bool {
+    d.bytes.len  = 0;
+    d.fixups.len = 0;
+    val res_done: res[usize, field.Refusal] = masc_codec.encode(d.s.codec, d.v, ins, ?d.bytes, ?d.fixups);
+    if (sel res_done.err || d.bytes.len != n || d.fixups.len != m) { ret false; }
+    var i: usize = 0;
+    for (i < n) {
+        if (d.bytes.data[i] != bytes[i]) { ret false; }
+        i = i + 1;
+    }
+    i = 0;
+    for (i < m) {
+        val x: *field.Fixup = ?d.fixups.data[i];
+        val y: *field.Fixup = ?fixups[i];
+        if (x.kind != y.kind || x.operand != y.operand || x.offset != y.offset || x.symbol != y.symbol || x.addend != y.addend) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# each immediate of `st` the symbol of its operand `k` implies, set to zero where that encodes the same bytes and
+# fixups, so the text leaves it to the symbol's specifier: a move wide's shift under a group, whose kind fixes hw
+# (aaelf64, "Group relocations"), as `movn x0, #:tprel_g1:v` and not `movn x0, #:tprel_g1:v, lsl #16`
+fun implied_by(d: *Disasm, st: *Step, k: u32) {
+    d.bytes.len  = 0;
+    d.fixups.len = 0;
+    val res_done: res[usize, field.Refusal] = masc_codec.encode(d.s.codec, d.v, ?st.ins, ?d.bytes, ?d.fixups);
+    if (sel res_done.err || d.bytes.len > IMPLIED_BYTES || d.fixups.len > IMPLIED_FIXUPS) { ret; }
+    var bytes:  [IMPLIED_BYTES]u8;
+    var fixups: [IMPLIED_FIXUPS]field.Fixup;
+    val n:      usize = d.bytes.len;
+    val m:      usize = d.fixups.len;
+    var i:      usize = 0;
+    for (i < n) {
+        bytes[i] = d.bytes.data[i];
+        i        = i + 1;
+    }
+    i = 0;
+    for (i < m) {
+        fixups[i] = d.fixups.data[i];
+        i         = i + 1;
+    }
+    var j: u32 = 0;
+    for (j < st.ins.count) {
+        val v: operand.Value = st.values.data[j];
+        if (sel v.immediate) {
+            if (j != k && v.immediate != 0) {
+                st.values.data[j] = operand.Value.immediate{0};
+                if (!encodes_as(d, ?st.ins, ?bytes[0], n, ?fixups[0], m)) { st.values.data[j] = v; }
+            }
+        }
+        j = j + 1;
+    }
+}
+
+# the handle `h` noted as one the statement names
+pub fun note(d: *Disasm, h: u32) bool {
+    var i: u32 = 0;
+    for (i < d.names) {
+        if (d.named[i] == h) { ret true; }
+        i = i + 1;
+    }
+    if (d.names >= relax.MAX_STEPS) { ret false; }
+    d.named[d.names] = h;
+    d.names          = d.names + 1;
+    ret true;
+}
+
+# the place relocation `r` names in section `section`, none when it names a place of another section or, unless
+# `preempted`, a symbol other objects may preempt
+fun own_place(d: *Disasm, r: *mink_object.Reloc, section: u32, preempted: bool) opt[u64] {
+    if (!sel r.target.symbol) { ret opt[u64].none{}; }
+    val sym: *mink_object.Symbol = symbol_of(d, r.target.symbol.index);
+    if (!sel sym.def.placed)                                      { ret opt[u64].none{}; }
+    if (!preempted && symbol.binds(sym.binding, symbol.EXTERNAL)) { ret opt[u64].none{}; }
+    val p: mink_object.Place = sym.def.placed;
+    if (p.section.index != section) { ret opt[u64].none{}; }
+    val to: i64 = p.offset:~i64 + r.addend;
+    if (to < 0) { ret opt[u64].none{}; }
+    ret opt[u64].some{to:~u64};
+}
+
+# whether a marker the linker resizes an instruction by, a relocation naming nothing other than the set's realign
+# marker, lies at an offset from `lo` up to `hi` of section `section`
+fun resized(d: *Disasm, section: u32, lo: u64, hi: u64) bool {
+    var want: Site  = Site{section: section, offset: lo, reloc: 0};
+    var a:    usize = 0;
+    var b:    usize = d.sites.len;
+    for (a < b) {
+        val mid: usize = a + (b - a) / 2;
+        if (by_site(?d.sites.data[mid], ?want) < 0) { a = mid + 1; }
+        or                                          { b = mid; }
+    }
+    for (a < d.sites.len && d.sites.data[a].section == section && d.sites.data[a].offset < hi) {
+        val r: *mink_object.Reloc = reloc_of(d, ?d.sites.data[a]);
+        if (sel r.target.none && !binds(d, r.kind, d.s.realign)) { ret true; }
+        a = a + 1;
+    }
+    ret false;
+}
+
+# refused when the reassembly would resolve relocation `r` at `site`, which the object keeps: the builder folds its kind
+# held as value `v` of operand `desc`, nil for a datum, it names a place of its own section other objects cannot preempt,
+# in the statement's own atom where the format cuts its files at their symbols, and no instruction the linker may resize
+# lies between that place and the statement at `at`, as the builder measures it. a text that kept it would need the relocation stated by itself, which the dialect has no directive for
+pub fun unfolded(d: *Disasm, site: *Site, r: *mink_object.Reloc, desc: *operand.Operand, v: *operand.Value, at: u64) err[fail.Fail] {
+    if (!build_layout.folds(desc, v, r.kind)) { ret err[fail.Fail].ok{}; }
+    val opt_own_place: opt[u64] = own_place(d, r, site.section, false);
+    if (sel opt_own_place.none) { ret err[fail.Fail].ok{}; }
+    var lo: u64 = at;
+    var hi: u64 = at + 1;
+    if (opt_own_place.some < lo)                        { lo = opt_own_place.some; }
+    if (opt_own_place.some > hi)                        { hi = opt_own_place.some; }
+    if (resized(d, site.section, lo, hi))               { ret err[fail.Fail].ok{}; }
+    if (apart(d, site.section, at, opt_own_place.some)) { ret err[fail.Fail].ok{}; }
+    ret refusal(FOLDED, site.section, site.offset);
+}
+
+# whether places `from` and `to` of section `section` lie in two atoms where the object's format cuts its files at their
+# symbols, so the builder leaves the distance between them to the linker (`masc.build.layout.same_item`): an atom
+# starts at each named symbol the object places, and the places before every one are an atom of their own
+fun apart(d: *Disasm, section: u32, from: u64, to: u64) bool {
+    if (!sel d.cut.symbols) { ret false; }
+    ret atom_start(d, section, from) != atom_start(d, section, to);
+}
+
+# the offset of the named symbol placed last at or before `at` in section `section`, -1 before every one
+fun atom_start(d: *Disasm, section: u32, at: u64) i64 {
+    var lo: usize = 0;
+    var hi: usize = d.labels.len;
+    for (lo < hi) {
+        val mid: usize = lo + (hi - lo) / 2;
+        val l:   Label = d.labels.data[mid];
+        if (l.section < section || (l.section == section && l.offset <= at)) { lo = mid + 1; }
+        or                                                                   { hi = mid; }
+    }
+    for (lo > 0 && d.labels.data[lo - 1].section == section) {
+        lo = lo - 1;
+        if (d.labels.data[lo].handle <= d.count) { ret d.labels.data[lo].offset:~i64; }
+    }
+    ret -1;
+}
+
+# the section relocation `r` names a place of, none when it names no placed symbol
+fun section_named(d: *Disasm, r: *mink_object.Reloc) opt[u32] {
+    if (!sel r.target.symbol) { ret opt[u32].none{}; }
+    val sym: *mink_object.Symbol = symbol_of(d, r.target.symbol.index);
+    if (!sel sym.def.placed) { ret opt[u32].none{}; }
+    ret opt[u32].some{sym.def.placed.section.index};
+}
+
+# refused when the reassembly would resolve the difference relocations `add` and `sub` at `site`, which the object
+# keeps: both name places of one section, in one atom where the format cuts its files at their symbols, and no
+# instruction the linker may resize lies between them, as the builder folds `a - b`, but for a symbol other objects may
+# preempt less the datum's own place
+pub fun pair_unfolded(d: *Disasm, site: *Site, add: *mink_object.Reloc, sub: *mink_object.Reloc) err[fail.Fail] {
+    val opt_home: opt[u32] = section_named(d, add);
+    if (sel opt_home.none) { ret err[fail.Fail].ok{}; }
+    val opt_own_place:     opt[u64] = own_place(d, add, opt_home.some, true);
+    val opt_own_place_sub: opt[u64] = own_place(d, sub, opt_home.some, true);
+    if (sel opt_own_place.none)     { ret err[fail.Fail].ok{}; }
+    if (sel opt_own_place_sub.none) { ret err[fail.Fail].ok{}; }
+    val here:      bool     = opt_home.some == site.section && opt_own_place_sub.some == site.offset;
+    val opt_fixed: opt[u64] = own_place(d, add, opt_home.some, false);
+    if (here && sel opt_fixed.none) { ret err[fail.Fail].ok{}; }
+    var lo: u64 = opt_own_place.some;
+    var hi: u64 = opt_own_place_sub.some;
+    if (hi < lo) {
+        lo = opt_own_place_sub.some;
+        hi = opt_own_place.some;
+    }
+    if (resized(d, opt_home.some, lo, hi))                                   { ret err[fail.Fail].ok{}; }
+    if (apart(d, opt_home.some, opt_own_place.some, opt_own_place_sub.some)) { ret err[fail.Fail].ok{}; }
+    ret refusal(FOLDED, site.section, site.offset);
+}
+
+# each relocation of the decoded step `st` among `first` to `end` given to the operand whose field it patches, those
+# the statement may leave to `.reloc` left
+pub fun take(d: *Disasm, st: *Step, first: usize, end: usize) res[bool, fail.Fail] {
+    if (d.stating == ALL_STATED) { ret res[bool, fail.Fail].ok{true}; }
+    var i: usize = first;
+    for (i < end) {
+        val site: *Site = ?d.sites.data[i];
+        i = i + 1;
+        if (site.offset < st.at || site.offset >= st.at + st.len::u64) { cnt; }
+        val r:         *mink_object.Reloc         = reloc_of(d, site);
+        val res_aimed: res[opt[Aimed], fail.Fail] = aim(d, r, site);
+        if (sel res_aimed.err)     { ret res[bool, fail.Fail].err{res_aimed.err}; }
+        if (sel res_aimed.ok.none) { cnt; }
+        if (sel r.minus.some)      { ret res[bool, fail.Fail].ok{false}; }
+        val off:   usize = (site.offset - st.at)::usize;
+        var given: bool  = false;
+        var k:     u32   = 0;
+        for (k < st.ins.count && !given) {
+            # a marker operand takes the relocation of its kind at the instruction's start, as a marked row's does
+            val desc: *operand.Operand = ?st.ins.row.operands.at[k];
+            if (sel desc.shape.marker) {
+                if (off == 0 && sel st.values.data[k].none && binds(d, r.kind, desc.shape.marker)) {
+                    if (!note(d, res_aimed.ok.some.handle)) { ret res[bool, fail.Fail].ok{false}; }
+                    st.values.data[k] = operand.Value.symbol{operand.Symbol{id: res_aimed.ok.some.handle, addend: res_aimed.ok.some.addend, fixup: desc.shape.marker}};
+                    given             = true;
+                }
+                k = k + 1;
+                cnt;
+            }
+            val opt_probe: opt[Probed]       = probe(d, ?st.ins, k, operand.NO_FIXUP);
+            var placed:    Probed            = Probed{offset: 0, kind: operand.NO_FIXUP};
+            var hit:       bool              = false;
+            var f:         operand.FixupKind = fixup_for(d, r.kind, operand.default_fixup(?st.ins.row.operands.at[k]));
+            if (sel opt_probe.some) {
+                placed = opt_probe.some;
+                hit    = placed.offset == off;
+            }
+            # a kind that places its relocation elsewhere than the field is found where it places it, and a kind that fixes
+            # bits the default kind refuses, as a move wide's group under its hw, is found by its own kind alone
+            if (!hit && f != operand.NO_FIXUP && operand.default_fixup(?st.ins.row.operands.at[k]) != operand.NO_FIXUP) {
+                val opt_moved: opt[Probed] = probe(d, ?st.ins, k, f);
+                if (sel opt_moved.some && opt_moved.some.offset == off) {
+                    placed = Probed{offset: off, kind: operand.NO_FIXUP};
+                    hit    = true;
+                }
+            }
+            if (hit) {
+                if (f == operand.NO_FIXUP || holds_symbol(?st.values.data[k])) {
+                    # the operand takes no relocation of the kind, which a statement that may leaves to `.reloc`
+                    if (d.stating == NONE_STATED) { ret res[bool, fail.Fail].ok{false}; }
+                    k = k + 1;
+                    cnt;
+                }
+                if (!note(d, res_aimed.ok.some.handle)) { ret res[bool, fail.Fail].ok{false}; }
+                # the text states the symbol's addend, which the reassembly biases as the builder does
+                val addend: i64 = res_aimed.ok.some.addend - build_encode.bias(st.ins.row, st.len, k::usize, off, r.kind);
+                # a symbol of the kind the encoder gives it states none, as a rip-relative address its pc-relative kind
+                f = stated_as(d, r.kind, operand.default_fixup(?st.ins.row.operands.at[k]), placed.kind, f, addend);
+                var named:    operand.Value  = symbolic(st.values.data[k], operand.Symbol{id: res_aimed.ok.some.handle, addend: addend, fixup: f});
+                val err_kept: err[fail.Fail] = unfolded(d, site, r, ?st.ins.row.operands.at[k], ?named, st.at);
+                # a relocation the reassembly would fold is kept only by a `.reloc`, the operand left its number
+                if (sel err_kept.err) {
+                    if (d.stating == NONE_STATED) { ret res[bool, fail.Fail].ok{false}; }
+                }
+                or {
+                    st.values.data[k] = named;
+                    implied_by(d, st, k);
+                }
+                given = true;
+            }
+            k = k + 1;
+        }
+        if (!given && d.stating == NONE_STATED) { ret res[bool, fail.Fail].ok{false}; }
+    }
+    ret res[bool, fail.Fail].ok{true};
+}
+
+# the distance from `at` of section `section` to what handle `handle` plus `addend` names, as the assembler measures
+# it reading the text back: none when it names a symbol other objects may preempt, a place in another section, or one
+# in another atom (`apart`)
+fun reach_of(d: *Disasm, section: u32, at: u64, handle: u32, addend: i64) opt[i64] {
+    var place: u64 = 0;
+    if (handle <= d.count) {
+        val sym: *mink_object.Symbol = symbol_of(d, handle - 1);
+        if (!sel sym.def.placed)                        { ret opt[i64].none{}; }
+        if (symbol.binds(sym.binding, symbol.EXTERNAL)) { ret opt[i64].none{}; }
+        val p: mink_object.Place = sym.def.placed;
+        if (p.section.index != section) { ret opt[i64].none{}; }
+        place = p.offset;
+    }
+    or {
+        val anchor: *Label = ?d.anchors.data[(handle - d.count - 1)::usize];
+        if (anchor.section != section) { ret opt[i64].none{}; }
+        place = anchor.offset;
+    }
+    val to: i64 = place:~i64 + addend;
+    if (to >= 0 && apart(d, section, at, to:~u64)) { ret opt[i64].none{}; }
+    ret opt[i64].some{to - at:~i64};
+}
+
+# the form instruction `chosen` at `at` of section `section` takes as the builder lays it out, into `out`: grown
+# through the set's relaxations while its relaxed operand's target, measured in the object, is out of reach or only
+# the linker knows it
+fun laid_out(d: *Disasm, section: u32, at: u64, chosen: *relax.Emitted, out: *relax.Expansion) bool {
+    var ins:       inst.Inst              = inst.Inst{row: chosen.row, values: ?chosen.values[0], count: chosen.row.operands.len, form: chosen.form};
+    var opt_reach: opt[i64]               = opt[i64].none{};
+    val opt_find:  opt[*relax.Relaxation] = relax.find(d.s.relax, chosen.row);
+    if (sel opt_find.some) {
+        val v: *operand.Value = ?chosen.values[opt_find.some.operand];
+        if (sel v.symbol) { opt_reach = reach_of(d, section, at, v.symbol.id, v.symbol.addend); }
+    }
+    var shortening: cmp.Shortening = cmp.Shortening{codec: d.s.codec, all: d.s.compress, ctx: d.v};
+    var levels:     u32            = 0;
+    for (levels <= d.s.relax.len) {
+        var target:  u32      = 0;
+        val opt_why: opt[str] = relax.grown(d.s.codec, d.v, d.s.relax, ?ins, levels, opt[i64].none{}, cmp.shorten(?shortening), out, ?target, ?d.bytes, ?d.fixups);
+        if (sel opt_why.some) { ret false; }
+        out.steps[0].marker = chosen.marker;
+        val opt_reached: opt[bool] = relax.reaches(d.s.codec, d.v, d.s.relax, out, target, opt_reach, ?d.bytes, ?d.fixups);
+        if (sel opt_reached.none) { ret false; }
+        if (opt_reached.some)     { ret true; }
+        levels = levels + 1;
+    }
+    ret false;
+}
+
+# step `ins` at `offset` of section `section` encoded into the disassembler's bytes and fixups as the builder writes it:
+# a value naming by its distance from the program counter a place of the section the builder folds it to
+# (`build.folds`), with no instruction the linker may resize between, encoded as that distance from the step's anchor,
+# and with one between, relocated with its field holding that distance (`masc.build.layout.laid`), answering its
+# length, none when it does not encode
+fun encoded(d: *Disasm, section: u32, offset: u64, ins: *inst.Inst) opt[usize] {
+    vector.truncate[u8](?d.bytes, 0);
+    vector.truncate[field.Fixup](?d.fixups, 0);
+    val res_done: res[usize, field.Refusal] = masc_codec.encode(d.s.codec, d.v, ins, ?d.bytes, ?d.fixups);
+    if (sel res_done.err) { ret opt[usize].none{}; }
+    var values: [operand.MAX_OPERANDS]operand.Value;
+    var shown:  [operand.MAX_OPERANDS]operand.Value;
+    var any:    bool = false;
+    var laid:   bool = false;
+    var k:      u32  = 0;
+    for (k < ins.count) {
+        values[k] = ins.values[k];
+        shown[k]  = ins.values[k];
+        val desc:    *operand.Operand    = ?ins.row.operands.at[k];
+        val opt_sym: opt[operand.Symbol] = operand.pc_symbol(desc, ?values[k]);
+        if (sel opt_sym.some) {
+            var fx: operand.FixupKind = operand.value_fixup(desc, ?values[k]);
+            if (opt_sym.some.fixup != operand.NO_FIXUP) { fx = opt_sym.some.fixup; }
+            val opt_reach: opt[i64] = reach_of(d, section, offset, opt_sym.some.id, opt_sym.some.addend);
+            var by:        i64      = 0;
+            var near:      bool     = false;
+            if (sel opt_reach.some) {
+                by   = opt_reach.some;
+                near = true;
+            }
+            if (near && build_layout.folds(desc, ?values[k], written_kind(d, fx))) {
+                val to: i64 = offset:~i64 + by;
+                var lo: u64 = offset;
+                var hi: u64 = offset + 1;
+                if (to >= 0 && to:~u64 < lo) { lo = to:~u64; }
+                if (to >= 0 && to:~u64 > hi) { hi = to:~u64; }
+                var dist: i64 = by;
+                if (operand.anchor_of(desc) == operand.END) { dist = dist - res_done.ok::i64; }
+                shown[k] = operand.resolved(?values[k], dist);
+                if (resized(d, section, lo, hi)) { laid = true; }
+                or {
+                    values[k] = shown[k];
+                    any       = true;
+                }
+            }
+        }
+        k = k + 1;
+    }
+    var len: usize = res_done.ok;
+    if (any) {
+        var again: inst.Inst = inst.Inst{row: ins.row, values: ?values[0], count: ins.count, form: ins.form};
+        vector.truncate[u8](?d.bytes, 0);
+        vector.truncate[field.Fixup](?d.fixups, 0);
+        val res_redone: res[usize, field.Refusal] = masc_codec.encode(d.s.codec, d.v, ?again, ?d.bytes, ?d.fixups);
+        if (sel res_redone.err) { ret opt[usize].none{}; }
+        len = res_redone.ok;
+    }
+    if (laid) {
+        var whole:         inst.Inst          = inst.Inst{row: ins.row, values: ?shown[0], count: ins.count, form: ins.form};
+        val err_rewritten: err[field.Refusal] = masc_codec.rewrite(d.s.codec, d.v, ?whole, ?d.bytes, 0, len, ?d.fixups);
+        if (sel err_rewritten.err) { ret opt[usize].none{}; }
+    }
+    ret opt[usize].some{len};
+}
+
+# whether the expansion `ex` encoded at `at` of section `section` as the builder writes it is the bytes of `data` up to
+# `stop` and makes exactly the relocations among `first` to `end`
+pub fun matches(d: *Disasm, section: u32, ex: *relax.Expansion, data: *u8, len: usize, at: u64, stop: u64, first: usize, end: usize) bool {
+    var used:  [relax.MAX_STEPS * operand.MAX_OPERANDS + relax.MAX_STEPS]bool;
+    var total: usize = end - first;
+    if (total > relax.MAX_STEPS::usize * (operand.MAX_OPERANDS::usize + 1)) { ret false; }
+    var u: usize = 0;
+    for (u < total) {
+        used[u] = false;
+        u       = u + 1;
+    }
+    var fixed: bool = false;
+    var i:     u32  = 0;
+    for (i < ex.count && ex.count > 1) {
+        var k: u32 = 0;
+        for (k < ex.steps[i].row.operands.len) {
+            fixed = fixed || holds_symbol(?ex.steps[i].values[k]);
+            k     = k + 1;
+        }
+        i = i + 1;
+    }
+    var offset: u64 = at;
+    var laid:   relax.Expansion;
+    var l:      u32 = 0;
+    i = 0;
+    for (i < ex.count) {
+        var chosen: relax.Emitted = ex.steps[i];
+        var given:  inst.Inst     = inst.Inst{row: chosen.row, values: ?chosen.values[0], count: chosen.row.operands.len, form: chosen.form};
+        var packed: relax.Emitted;
+        if (!fixed && cmp.compress(d.s.codec, d.s.compress, d.s.relax, d.v, ?given, ?packed)) {
+            packed.marker = chosen.marker;
+            chosen        = packed;
+        }
+        # a sequence holding a symbol keeps the form its relocations fix, and anything else is laid out as the builder lays it
+        laid.count    = 1;
+        laid.steps[0] = chosen;
+        if (!fixed && !laid_out(d, section, offset, ?chosen, ?laid)) { ret false; }
+        i = i + 1;
+        l = 0;
+        for (l < laid.count) {
+            val step: *relax.Emitted = ?laid.steps[l];
+            l = l + 1;
+            var ins:      inst.Inst  = inst.Inst{row: step.row, values: ?step.values[0], count: step.row.operands.len, form: step.form};
+            val opt_done: opt[usize] = encoded(d, section, offset, ?ins);
+            if (sel opt_done.none)                      { ret false; }
+            if (offset + opt_done.some::u64 > len::u64) { ret false; }
+            var b: usize = 0;
+            for (b < opt_done.some) {
+                if (d.bytes.data[b] != data[offset::usize + b]) { ret false; }
+                b = b + 1;
+            }
+            var marker: operand.FixupKind = step.marker;
+            var f:      usize             = 0;
+            for (f < d.fixups.len) {
+                val fx:          *field.Fixup          = ?d.fixups.data[f];
+                val opt_span_of: opt[*core_fixup.Span] = core_fixup.span_of(d.s.spans, fx.kind);
+                if (sel opt_span_of.some) {
+                    if (mode.holds(?d.modes, opt_span_of.some.when)) { marker = opt_span_of.some.marker; }
+                }
+                var hit: bool  = false;
+                var j:   usize = 0;
+                for (j < total && !hit) {
+                    if (!used[j]) {
+                        val site: *Site              = ?d.sites.data[first + j];
+                        val r:    *mink_object.Reloc = reloc_of(d, site);
+                        if (site.offset == offset + fx.offset::u64 && r.kind == kind_of(d, written_as(d, fx.kind, fx.addend)) && sel r.minus.none) {
+                            val res_aim: res[opt[Aimed], fail.Fail] = aim(d, r, site);
+                            if (sel res_aim.ok) {
+                                val opt_aimed: opt[Aimed] = res_aim.ok;
+                                if (sel opt_aimed.some) {
+                                    if (opt_aimed.some.handle == fx.symbol && opt_aimed.some.addend == fx.addend + build_encode.bias(step.row, opt_done.some, fx.operand::usize, fx.offset, r.kind)) {
+                                        used[j] = true;
+                                        hit     = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    j = j + 1;
+                }
+                if (!hit) { ret false; }
+                f = f + 1;
+            }
+            if (marker != operand.NO_FIXUP) {
+                var hit: bool  = false;
+                var j:   usize = 0;
+                for (j < total && !hit) {
+                    if (!used[j]) {
+                        val site: *Site              = ?d.sites.data[first + j];
+                        val r:    *mink_object.Reloc = reloc_of(d, site);
+                        if (site.offset == offset && sel r.target.none && r.kind == kind_of(d, marker)) {
+                            used[j] = true;
+                            hit     = true;
+                        }
+                    }
+                    j = j + 1;
+                }
+                if (!hit) { ret false; }
+            }
+            offset = offset + opt_done.some::u64;
+        }
+    }
+    # what no step made is left to `.reloc` when the statement may leave it
+    vector.truncate[usize](?d.stated, 0);
+    u = 0;
+    for (u < total) {
+        if (!used[u]) {
+            if (d.stating == NONE_STATED || !held(vector.push[usize](?d.stated, first + u))) { ret false; }
+        }
+        u = u + 1;
+    }
+    ret offset == stop;
+}
+
+# relocation `j` of the sites stated by itself, `.reloc offset, name[, target]`, its kind named by the object's format's
+# row for it, refused when it subtracts a symbol of its own or the format names no row of its kind
+fun state_reloc(d: *Disasm, j: usize) err[fail.Fail] {
+    val site: *Site              = ?d.sites.data[j];
+    val r:    *mink_object.Reloc = reloc_of(d, site);
+    if (sel r.minus.some) { ret refusal(DIFFERENCE, site.section, site.offset); }
+    if (sel d.relocs.err) { ret refusal(UNROWED, site.section, site.offset); }
+    val res_row: res[*mink_row.Row, fail.Fail] = registry.relocation_by_kind(?d.relocs.ok, r.kind);
+    if (sel res_row.err) { ret refusal(UNROWED, site.section, site.offset); }
+    val res_aimed: res[opt[Aimed], fail.Fail] = aim(d, r, site);
+    if (sel res_aimed.err) { ret err[fail.Fail].err{res_aimed.err}; }
+    put(d, "\t.reloc ");
+    put_unsigned(d, site.offset);
+    put(d, ", ");
+    put(d, res_row.ok.name);
+    if (sel res_aimed.ok.some) {
+        put(d, ", ");
+        put_aimed(d, res_aimed.ok.some);
+    }
+    or (r.addend != 0) {
+        put(d, ", ");
+        put_signed(d, r.addend);
+    }
+    put_char(d, '\n');
+    ret err[fail.Fail].ok{};
+}
+
+# the relocations the statement that read back leaves to `.reloc` written after it
+pub fun put_stated(d: *Disasm) err[fail.Fail] {
+    var i: usize = 0;
+    for (i < d.stated.len) {
+        val err_done: err[fail.Fail] = state_reloc(d, d.stated.data[i]);
+        if (sel err_done.err) { ret err_done; }
+        i = i + 1;
+    }
+    vector.truncate[usize](?d.stated, 0);
+    ret err[fail.Fail].ok{};
+}
+
+# the relocation at the cursor, which no datum takes for `why`, stated by itself when the object's format names its
+# kind, taking no bytes, else refused for `why`
+pub fun stated_datum(d: *Disasm, why: fail.Fail) res[u64, fail.Fail] {
+    if (sel d.relocs.err) { ret res[u64, fail.Fail].err{why}; }
+    val err_done: err[fail.Fail] = state_reloc(d, d.ri);
+    if (sel err_done.err) { ret res[u64, fail.Fail].err{err_done.err}; }
+    d.ri = d.ri + 1;
+    ret res[u64, fail.Fail].ok{0};
+}
+
+# the text from `start` to the output's end parsed as the assembler parses a statement, into `ex`, its stores grown
+# and the parse retried while they hold less than the statement takes, a store that failed to grow noted
+pub fun reparse(d: *Disasm, start: usize, ex: *relax.Expansion) bool {
+    for {
+        var rd: core_syntax.Reader = core_syntax.Reader{
+            text:    d.out.data,
+            start:   start,
+            at:      start,
+            end:     d.out.len,
+            origin:  diagnostic.START,
+            codec:   d.s.codec,
+            ctx:     d.v,
+            syntax:  d.syntax,
+            modes:   ?d.modes,
+            symbols: ?d.symbols,
+            context: nil,
+            row:     nil,
+            format:  d.dialect.format,
+        };
+        core_syntax.over(?rd, ?d.stores);
+        val err_statement: err[diagnostic.Diagnostic] = parse.statement(?rd, ex);
+        val res_again:     res[bool, A.Error]         = core_syntax.regrown(?rd, ?d.stores);
+        if (sel res_again.err) {
+            d.full = true;
+            ret false;
+        }
+        if (!res_again.ok) { ret sel err_statement.ok; }
+    }
+}
+
+# the expression naming `aimed`
+pub fun put_aimed(d: *Disasm, aimed: Aimed) {
+    put_symbol(d, named(d::ptr, aimed.handle));
+    if (aimed.addend > 0)  { put_char(d, '+'); }
+    if (aimed.addend != 0) { put_signed(d, aimed.addend); }
+}

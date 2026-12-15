@@ -1,0 +1,660 @@
+use masc.core.compress;
+use masc.core.config;
+use masc.core.effect;
+use masc.core.fixup;
+use masc.core.index;
+use masc.core.operand;
+use masc.core.quantity;
+use masc.core.register;
+use masc.core.row;
+use masc.core.state;
+use masc.core.stream;
+use masc.walk.api.Aligned;
+use masc.walk.api.Calls;
+use masc.walk.api.Code;
+use masc.walk.api.Declassified;
+use masc.walk.api.Results;
+use masc.walk.api.Secrets;
+use mink_arch: mink.catalog.arch;
+use A:         std.allocator;
+use std.collections.vector;
+use std.math.bits;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.option.opt;
+use std.types.size.usize;
+
+# the version of a register's value on entry
+pub val ENTRY: u64 = 0;
+
+# the version of the stack pointer's row holding the aligned origin (`Aligned`), which no instruction or join makes, as
+# their versions are twice an offset plus 1 or 2
+pub val ALIGNED: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+
+# the register file of a set that names no register, as a typed stream's
+pub val NO_FILE: register.File = register.File{
+    quantities:     quantity.NO_QUANTITIES,
+    bindings:       quantity.NO_BINDINGS,
+    slot_count:     0,
+    classes:        nil,
+    class_count:    0,
+    class_names:    index.NO_ENTRIES,
+    registers:      nil,
+    register_count: 0,
+    aliases:        nil,
+    alias_count:    0,
+    names:          index.NO_ENTRIES,
+    columns:        nil,
+    column_count:   0,
+    lying:          nil,
+    lying_first:    nil,
+    views:          nil,
+    dense:          nil,
+    dense_pages:    nil,
+    dense_rows:     nil,
+};
+
+# an extent that may hold a secret
+# ---
+# base:    the register row its address is formed from, the stack pointer's for one of a register of a known offset, the
+#          index of the local holding it in code of a typed stream, which has no rows, effect.NO_ROW for an address
+#          neither forms
+# space:   of one off a local, its index space
+# version: the version of that register's value, ENTRY for one of a register of a known offset
+# symbol:  with base effect.NO_ROW, the symbol whose address it is off, operand.NO_SYMBOL for an address the walk does
+#          not place
+# slot:    whether it is off the address of the symbol's got slot rather than the symbol's
+# offset:  added to it
+# length:  the bytes it covers, 0 for a length the walk does not know
+# indexed: whether a register decides its offset, as an index or a stride, so it is known only to lie off its base's
+#          value, at an offset and of a length the walk does not know, both 0
+# apart:   whether it is of an extent stated to hold no global's bytes (`Extent.no_global`), never with a symbol
+# within:  of an access a within seed places, whether it is known only to lie within the extent, not to cover it,
+#          which no extent held or known public is
+pub rec Held {
+    base:    u32;
+    space:   u16;
+    version: u64;
+    symbol:  u32;
+    slot:    bool;
+    offset:  i64;
+    length:  u64;
+    indexed: bool;
+    apart:   bool;
+    within:  bool;
+}
+
+# what a register row holds of a symbol's address, as the sites of the instructions writing it place it
+# ---
+# piece:     fixup.WHOLE for the address, fixup.HIGH for its high part a low part completes, fixup.NO_PIECE for none
+# symbol:    the symbol
+# offset:    added to its address
+# slot:      whether it is of the symbol's got slot rather than the symbol
+# partnered: for a high part, whether a low part completes it only by naming its instruction as its partner, as
+#            risc-v's pcrel_hi20, else by naming the same symbol and offset, as aarch64's page
+# site:      for a high part, where the instruction that formed it starts
+pub rec Formed {
+    piece:     fixup.Piece;
+    symbol:    u32;
+    offset:    i64;
+    slot:      bool;
+    partnered: bool;
+    site:      u64;
+}
+
+pub val UNFORMED: Formed = Formed{piece: fixup.NO_PIECE, symbol: operand.NO_SYMBOL, offset: 0, slot: false, partnered: false, site: 0};
+
+# a register row given a symbol's address or a part of one by the instruction walked
+pub rec Forming {
+    row:    u32;
+    formed: Formed;
+}
+
+# the value a register holds as an offset from one version of a register's value, the stack pointer's on entry among
+# them, or as a number of its own
+# ---
+# known:   whether the walk knows it
+# offset:  the offset, or the number, when it does
+# number:  whether it is the number `offset`, which no register moves, as a large offset risc-v's lui builds
+# root:    the register row the offset is from, when it is not a number
+# version: the version of that row's value
+pub rec Frame {
+    known:   bool;
+    offset:  i64;
+    number:  bool;
+    root:    u32;
+    version: u64;
+}
+
+pub val UNKNOWN: Frame = Frame{known: false, offset: 0, number: false, root: effect.NO_ROW, version: ENTRY};
+
+# an extent the walk does not place
+pub val UNPLACED: Held = Held{base: effect.NO_ROW, version: ENTRY, symbol: operand.NO_SYMBOL, slot: false, offset: 0, length: 0, indexed: false, apart: false};
+
+# a register given a known value by the instruction walked
+# ---
+# row:   its row
+# frame: the value
+pub rec Moved {
+    row:   u32;
+    frame: Frame;
+}
+
+# a register the instruction walked writes as a stated function of what it reads, so its secrecy is its inputs' and
+# not all the instruction reads
+# ---
+# row:    its row
+# secret: whether any input of its value may hold a secret
+pub rec Derived {
+    row:    u32;
+    secret: bool;
+}
+
+# a register row as it was where a call starts
+# ---
+# row:     its row
+# taint:   whether it may hold a secret
+# version: its version
+# frame:   its offset from the stack pointer's value on entry
+pub rec Saved {
+    row:     u32;
+    taint:   bool;
+    version: u64;
+    frame:   Frame;
+}
+
+# what is secret where an instruction starts
+# ---
+# taint:    the register rows that may hold a secret in some bit, one bit per row, every row overlapping one that does
+#           included
+# versions: the version of each register row's value
+# frames:   the offset of each register row's value from the stack pointer's on entry
+# formed:   what each register row's value holds of a symbol's address
+# held:     the extents that may hold a secret, no two of one register's version or one symbol overlapping or meeting
+#           where `joins` would make them one
+# public:   the extents a declassify point after an instruction made public, or a store of no secret placed exactly in the
+#           frame, which hold no secret whatever `held` and `anywhere` say until a secret may be stored there
+# anywhere: whether a secret may be at any address but those `spared` holds
+# untyped:  with `anywhere`, whether that secret may be at an address no statement types secret, so a callee whose reads
+#           are not stated may reach it through storage its type calls public: not where every store of a secret the
+#           walk does not place was stated secret, as each of machine code is, or a trusted callee's, checked so
+# spared:   the extents a call model kept, which hold what `held` and `public` say even when `anywhere` is set, empty
+#           unless it is
+# config:   the configuration state in force, none when not known
+# stack:    a typed stream's operand stack, the bottom first, whether each value may hold a secret
+# entries:  the keys of the index space entries that may hold a secret, by `key`, ascending, or with `except` the
+#           entries known to hold none
+# except:   whether every entry `entries` does not name may hold a secret, as after a call
+# pointed:  the register values a pointer seed's statement holds for, each loaded from a slot no inline block's store
+#           may have rewritten, or moved from one such by a relation (`carry_pointers`)
+# rebound:  the frame extents an inline block's store wrote, whose pointer no longer holds what a binding states of it
+# unbound:  whether an inline block's store the walk does not place in the frame, or a call writing memory, may have
+#           rewritten any frame slot that is not private
+# written:  the frame extents a store of the function's own placed exactly there wrote, whatever it stored, which no
+#           store it does not place unwrites
+# slotted:  the private frame slots holding a register's value a store left there, which a load of the slot gives back
+# bytes:    of each bank of general registers the walk holds per byte (`Walk.banks`), the bytes that may hold a secret,
+#           bit k its k-th byte from its least significant. a row's bit in `taint` is set exactly where one of its bytes
+#           here is, and a tainted row none of whose bytes is set holds a secret in every byte
+pub rec Point {
+    taint:    vector.Vector[u64];
+    versions: vector.Vector[u64];
+    frames:   vector.Vector[Frame];
+    formed:   vector.Vector[Formed];
+    held:     vector.Vector[Held];
+    public:   vector.Vector[Held];
+    anywhere: bool;
+    untyped:  bool;
+    spared:   vector.Vector[Held];
+    config:   opt[config.State];
+    stack:    vector.Vector[bool];
+    entries:  vector.Vector[u64];
+    except:   bool;
+    pointed:  vector.Vector[Pointed];
+    rebound:  vector.Vector[Held];
+    unbound:  bool;
+    written:  vector.Vector[Held];
+    slotted:  vector.Vector[Slotted];
+    bytes:    vector.Vector[u8];
+}
+
+# a register's value the walk carries through a private frame slot: the slot, placed exactly, and the value a store of a
+# register as wide as the stack pointer left there, a number or a register's value on entry, which no instruction makes
+# anew. a private slot is reached only by accesses the walk places exactly in the frame, so every write that could
+# change what it holds is one the walk sees, and a load of it gives the register the value stored
+# ---
+# at:    the slot
+# frame: the value
+pub rec Slotted {
+    at:    Held;
+    frame: Frame;
+}
+
+# a memory access of one instruction, placed as the walk names extents
+# ---
+# reads:   whether it reads
+# writes:  whether it writes
+# operand: the memory operand whose access it is, field.NO_OPERAND for one an effect states through a pointer or none
+# at:      the extent it touches
+# row:     the register row its address is formed from, effect.NO_ROW for none
+# rebased: what naming it off the stack pointer added to its offset from that row's value, 0 when it is not
+# named:   the operand an access seed names it by: the one its footprint states it through, or its memory operand,
+#          field.NO_OPERAND for none
+# index:   its position in the footprint's accesses, NO_ACCESS for a memory operand the footprint states none of
+# seeded:  whether an access seed states what it reads, which the walk takes for one it does not place
+# secret:  with `seeded`, whether what it reads may hold a secret
+# ranged:  whether a within seed places it, so a store's loop writes every byte of its range before it leaves
+pub rec Touch {
+    reads:   bool;
+    writes:  bool;
+    operand: u8;
+    at:      Held;
+    row:     u32;
+    rebased: i64;
+    named:   u8;
+    index:   u32;
+    seeded:  bool;
+    secret:  bool;
+    ranged:  bool;
+}
+
+# a pointer seed, with the register its instruction loads the pointer into once the walk has read the instruction
+# ---
+# at:     where the instruction starts
+# row:    the register row it writes the pointer into, effect.NO_ROW until the walk reads it, or where it writes other
+#         than one register from one access
+# secret: whether what the pointer reaches holds a secret
+pub rec Pointing {
+    at:     u64;
+    row:    u32;
+    secret: bool;
+}
+
+# a register value a pointer seed's statement holds for under a state
+# ---
+# row:     the register row
+# version: the version of its value the statement is of
+# secret:  whether what the pointer reaches holds a secret
+pub rec Pointed {
+    row:     u32;
+    version: u64;
+    secret:  bool;
+}
+
+# what the walk's ordered read of a typed stream found of the instruction starting at one offset
+# ---
+# len:     its bytes
+# counts:  where in `Walk.counts` the counts of its signature's types start, its pops' then its pushes', each how many
+#          values the type stands for, 0 for the polymorphic stack
+# targets: where in `Walk.targets` the blocks its depths name start
+# depths:  how many
+# block:   the block it opens, splits or closes, NO_BLOCK for none
+# catcher: the innermost catching block open around it, NO_BLOCK for none
+# stuck:   whether it pushes the polymorphic stack, so control does not go on past it
+pub rec Shape {
+    len:     usize;
+    counts:  u32;
+    targets: u32;
+    depths:  u32;
+    block:   u32;
+    catcher: u32;
+    stuck:   bool;
+}
+
+# a catch clause of a catching block
+# ---
+# block:  the block whose label it takes control to
+# values: how many values it leaves on that label's stack
+pub rec Clause {
+    block:  u32;
+    values: u32;
+}
+
+# a structured block of a typed stream's code
+# ---
+# open:    where the instruction opening it starts, NO_OFFSET for the function's body
+# body:    where its first instruction starts
+# split:   where the instruction splitting it into two arms starts, NO_OFFSET for none
+# close:   where the instruction closing it starts, NO_OFFSET while it is open
+# base:    the height of the operand stack below its params
+# params:  how many values pass into it
+# results: how many values it leaves
+# loops:   whether its label is its start, else its close
+# catcher: the innermost catching block open around what its body holds, itself when it catches, NO_BLOCK for none
+# outer:   the innermost catching block open around it, NO_BLOCK for none
+# clauses: where in `Walk.clauses` its catch clauses start
+# catches: how many
+# every:   whether one of them takes every throw, so nothing its body raises goes further out
+pub rec Block {
+    open:    usize;
+    body:    usize;
+    split:   usize;
+    close:   usize;
+    base:    u32;
+    params:  u32;
+    results: u32;
+    loops:   bool;
+    catcher: u32;
+    outer:   u32;
+    clauses: u32;
+    catches: u32;
+    every:   bool;
+}
+
+# the walk's storage
+# ---
+# a:        the allocator every list of the walk's storage is drawn from
+# code:     the code walked
+# timed:    whether each row's latency is asked, false for a set whose timing is not guaranteed
+# ctx:      the context it runs under, which decodes, takes footprints and picks the stack row and architecture
+# timing:   the context a row's timing is classified under, ctx itself where the caller assumes no timing promise
+# file:     the set's register file, NO_FILE for a set that names no register
+# words:    the words a set over the file's rows spans
+# stream:   the set's typed stream hooks, nil for a machine set
+# locals:   the keys of the entries the function holds of the spaces the hooks state as a function's own, ascending
+# points:   the state at each instruction start reached, by index into `states`, NO_POINT for none, THROUGH for one
+#           a run falls into, which holds no state of its own
+# states:   the states
+# queued:   the instruction starts whose state changed and are not walked since, one bit per offset
+# low:      no offset below it is queued
+# heads:    the instruction start of the run each one THROUGH holds was last walked in
+# fell:     the instruction each one THROUGH holds was last fallen into from
+# next:     the instruction the instruction walked falls into within its run, NO_OFFSET for none
+# pre:      the state where the instruction walked starts, filled only where a seed or declassify point after it reads
+#           it
+# named:    the rows the operands of the instruction walked name, one bit per row
+# touches:  the memory accesses of the instruction walked
+# shaped:   what the ordered read found of each instruction start of a typed stream, by index into `shapes`, NO_POINT
+#           for none
+# shapes:   what it found
+# counts:   the counts of the shapes' signatures
+# targets:  the blocks the shapes' depths name, by index into `blocks`
+# blocks:   the blocks of a typed stream's code, the function's body first
+# clauses:  the catch clauses of its catching blocks
+# carried:  the values a branch of the instruction walked carries to its label, the deepest first
+# popped:   the values the instruction walked pops, the deepest first
+# public:   the caller's declassify points
+# declared: the first declassify point at each offset, by index into `public`, NO_POINT for none
+# chain:    the next declassify point at the offset of each, NO_POINT for none
+# overlaps: the rows each row of the file shares storage with
+# stack:    the stack pointer's row, effect.NO_ROW for a set whose code has no call frames
+# moved:    the registers the instruction walked gives a known offset
+# derived:  the registers it writes as a stated function of what it reads, with their inputs' secrecy
+# secrets:  the caller's seeds
+# results:  the result pieces the function's declaration states, which every return and tail call leaves as stated,
+#           a tail call through a model by its callee's results
+# sown:     the first frame seed at each offset, by index into `secrets`, NO_POINT for none
+# sowing:   the next seed of its kind, frame, access or written, at the offset of each seed, NO_POINT for none
+# stated:   the first access seed at each offset, by index into `secrets`, NO_POINT for none
+# after:    the first written seed at each offset, by index into `secrets`, NO_POINT for none
+# private:  the private extents the seeds state, off the stack pointer's value on entry, those that overlap or meet
+#           joined into one, as only which bytes they cover is asked
+# objects:  the frame locals the seeds state, each as stated
+# typed:    the frame bytes the typed seeds state their locals' types lay out as public, held as the private extents are
+# laid:     the frame locals whose type the producer states, each byte of them no typed extent holds being of a secret type
+# calls:    the caller's call models
+# called:   the call model at each offset, by index into `calls`, NO_POINT for none
+# keeping:  the rows the call model of the instruction walked preserves, one bit per row
+# writing:  the rows it writes, one bit per row
+# kept:     the extents it keeps, placed where the call starts
+# owned:    the extents it takes as its own frame, placed where the call starts
+# accepted: the extents the call model of the instruction walked accepts a secret in, placed where the call starts
+# wrote:    the extents it writes, placed there
+# returned: of a call's result returned by reference, the bytes its declaration states public that held no secret
+#           where the call starts, placed there, which it leaves so
+# yielded:  of a call whose callee's results follow its arguments, the memory it leaves its result in, placed where the
+#           call starts
+# saved:    the stack pointer's rows as they were where the call starts
+# arch:     the architecture the context enters, whose bindings a site's relocation kind is read under, nil for none
+# sited:    the first site at each offset, by index into `code.sites`, NO_POINT for none
+# forming:  the registers the instruction walked gives a symbol's address or a part of one
+# state:    the state of the run walked, taken from the point at its head and changed in place by each instruction of it
+# lifted:   a copy of `state` the declassify points before the instruction walked make their places public in, which
+#           its reads are decided under
+# expanded: the set's compressions indexed by shorter row, which a compressed instruction is read as written through
+# written:  per operand of the instruction walked as it was written, before compression, the operand of the row decoded
+#           it takes its value through, field.NO_OPERAND for none, by which a seed's or a site's operand is read
+# at:       where the instruction walked starts
+# pointing: the pointer seeds
+# fixing:   the rows of registers the seeds state no instruction may leave a secret in, one bit per row
+# moding:   the rows of registers a state value the walk reads under is held in, one bit per row
+# switches: where the code's own switches of the timing mode start
+# inlined:  where the instructions of inline blocks start
+# saves:    the frame extents the seeds state only the frame code writes, off the stack pointer's value on entry
+# stating:  the pointer statements the instruction walked makes of the registers it writes, taken under the state where
+#           it starts
+# lanes:    each register row's place among the banks held per byte
+# banks:    the banks of general registers whose secrecy the walk holds per byte, at most MAX_BANKS
+# members:  the rows of each bank, laid end to end
+# valued:   the registers the instruction walked writes by a relation stating each byte, with the bytes that may hold a
+#           secret, taken under the state where it starts
+# storing:  the bytes of the register the instruction walked stores by a relation stating each byte that may hold a
+#           secret, none where no relation states its store
+# aligned:  the aligned origin the seeds state, none where the frame does not realign
+# framing:  in code of a typed stream, the key of the entry the frame statements name as holding the frame's base
+#           (`Origin.base`), none for none
+pub rec Walk {
+    a:        *A.Allocator;
+    code:     *Code;
+    timed:    bool;
+    ctx:      *state.Context;
+    timing:   *state.Context;
+    file:     *register.File;
+    words:    usize;
+    stream:   *stream.Hooks;
+    locals:   vector.Vector[u64];
+    points:   vector.Vector[u32];
+    states:   vector.Vector[Point];
+    queued:   vector.Vector[u64];
+    low:      usize;
+    heads:    vector.Vector[u32];
+    fell:     vector.Vector[usize];
+    next:     usize;
+    pre:      Point;
+    named:    vector.Vector[u64];
+    touches:  vector.Vector[Touch];
+    shaped:   vector.Vector[u32];
+    shapes:   vector.Vector[Shape];
+    counts:   vector.Vector[u32];
+    targets:  vector.Vector[u32];
+    blocks:   vector.Vector[Block];
+    clauses:  vector.Vector[Clause];
+    carried:  vector.Vector[bool];
+    popped:   vector.Vector[bool];
+    public:   *Declassified;
+    declared: vector.Vector[u32];
+    chain:    vector.Vector[u32];
+    overlaps: register.Overlaps;
+    stack:    u32;
+    moved:    vector.Vector[Moved];
+    derived:  vector.Vector[Derived];
+    secrets:  *Secrets;
+    results:  *Results;
+    sown:     vector.Vector[u32];
+    sowing:   vector.Vector[u32];
+    stated:   vector.Vector[u32];
+    after:    vector.Vector[u32];
+    private:  vector.Vector[Held];
+    objects:  vector.Vector[Held];
+    typed:    vector.Vector[Held];
+    laid:     vector.Vector[Held];
+    calls:    *Calls;
+    called:   vector.Vector[u32];
+    keeping:  vector.Vector[u64];
+    writing:  vector.Vector[u64];
+    kept:     vector.Vector[Held];
+    owned:    vector.Vector[Held];
+    accepted: vector.Vector[Held];
+    wrote:    vector.Vector[Held];
+    returned: vector.Vector[Held];
+    yielded:  vector.Vector[Held];
+    saved:    vector.Vector[Saved];
+    arch:     *mink_arch.Arch;
+    sited:    vector.Vector[u32];
+    forming:  vector.Vector[Forming];
+    state:    Point;
+    lifted:   Point;
+    expanded: compress.Expansions;
+    written:  [operand.MAX_OPERANDS]u8;
+    at:       usize;
+    pointing: vector.Vector[Pointing];
+    fixing:   vector.Vector[u64];
+    moding:   vector.Vector[u64];
+    switches: vector.Vector[u64];
+    inlined:  vector.Vector[u64];
+    saves:    vector.Vector[Held];
+    stating:  vector.Vector[Pointed];
+    lanes:    vector.Vector[Lane];
+    banks:    vector.Vector[Bank];
+    members:  vector.Vector[u32];
+    valued:   vector.Vector[Valued];
+    storing:  opt[u64];
+    aligned:  opt[Aligned];
+    framing:  opt[u64];
+}
+
+pub val NO_POINT: u32 = 0xFFFF_FFFF;
+
+pub val THROUGH: u32 = 0xFFFF_FFFE;
+
+pub val NO_BLOCK: u32 = 0xFFFF_FFFF;
+
+pub val NO_OFFSET: usize = 0 - 1;
+
+pub val NO_ACCESS: u32 = 0xFFFF_FFFF;
+
+# where `k` is in the ascending `keys`, or where it would go
+# ---
+# held: whether it is there
+# at:   its position, or the position it would take
+pub rec Found {
+    held: bool;
+    at:   usize;
+}
+
+# the bytes off the stack pointer's value on entry an extent in the frame of known offset and length may cover: its own
+# off the value on entry, and off the aligned origin every byte it covers wherever in its interval the origin lies
+pub rec Span {
+    low:  i64;
+    high: i64;
+}
+
+# the one data register an instruction moves whole between itself and a private frame slot through its one memory
+# access, and the slot
+# ---
+# row: the register's row, as wide as the stack pointer
+# at:  the slot, placed exactly, of the register's width
+pub rec Moving {
+    row: u32;
+    at:  Held;
+}
+
+# the data register operands of an instruction of one role, read or written whole, none a memory operand's, while
+# each is of one width
+# ---
+# count:  how many, 0 where two differ in width or one is not a plain register of a row
+# bytes:  the width of each
+# rows:   the register row of each
+# secret: whether each read may hold a secret under the point before the instruction
+pub rec Parts {
+    count:  u32;
+    bytes:  u64;
+    rows:   [16]u32;
+    secret: [16]bool;
+}
+
+pub val NO_PARTS: Parts = Parts{count: 0, bytes: 0};
+
+# the join of a call and what it accepts
+# ---
+# secret:     whether an argument register, a value it pops, an extent it reads, or any memory it does not keep or entry a
+#             callee reaches may hold a secret
+# unaccepted: whether one of those the model does not state the callee accepts a secret in may: an argument register,
+#             value it pops or read extent it does not accept, or, unless its reads are stated, memory it does not keep
+#             that no accepted read holds whole, an address no statement types secret (`Point.untyped`) or an entry a
+#             callee reaches
+# leak:       the bytes of the first argument register the walk holds byte by byte that hold a secret where the model
+#             accepts none, `WHOLE` where none does
+# pointed:    whether a pointer the callee's declaration states public points into a frame local that may hold a secret
+# argued:     whether an argument register, a value it pops or memory holding an argument of a callee whose results follow
+#             its arguments may hold a secret
+pub rec Joined {
+    secret:     bool;
+    unaccepted: bool;
+    leak:       Leak;
+    pointed:    bool;
+    argued:     bool;
+}
+
+# the bytes of a value that may hold a secret where it may hold none, bit k its k-th, in a value `width` bytes wide,
+# none and 0 where the walk holds the value whole
+pub rec Leak {
+    bytes: u64;
+    width: u8;
+}
+
+pub val WHOLE: Leak = Leak{bytes: 0, width: 0};
+
+# the bytes past which an extent is not checked byte by byte
+pub val MAX_SPREAD: u64 = 256;
+
+# a number a register holds and the register's width
+# ---
+# value: the number, sign-extended from the width
+# bits:  the width, at most 64
+pub rec Number {
+    value: i64;
+    bits:  u64;
+}
+
+# a register row's place among the bytes the walk holds per byte
+# ---
+# bank:  the bank of general registers it is part of, by index into `Walk.banks`, NO_BANK for a row the walk holds whole
+# at:    its first byte within the bank, from the bank's least significant
+# width: the bytes it covers
+pub rec Lane {
+    bank:  u32;
+    at:    u8;
+    width: u8;
+}
+
+# a bank of general registers whose secrecy the walk holds per byte
+# ---
+# top:   the row covering every byte of it, which a write killing it overwrites whole
+# first: where its rows start in `Walk.members`, the top first
+# count: how many
+pub rec Bank {
+    top:   u32;
+    first: u32;
+    count: u32;
+}
+
+# a register the instruction walked writes by a relation stating each byte
+# ---
+# row:   its row
+# bytes: its bytes that may hold a secret, bit k its k-th from its least significant
+pub rec Valued {
+    row:   u32;
+    bytes: u64;
+}
+
+pub val NO_BANK: u32 = 0xFFFF_FFFF;
+
+pub val MAX_BANKS: usize = 64;
+
+# the source of a bit of a register a spread writes that is a constant, or that may be computed from every input
+pub val CONSTANT_BIT: i64 = -1;
+
+pub val EVERY_BIT: i64 = -2;
+
+# a spread of no data line, a register read moved whole into the one written
+pub val MOVED: effect.Spread = 0xFF;
+
+# how many values an instruction of a typed stream pops and pushes, as the stream resolves its signature's types
+# ---
+# pops:   the values it pops
+# pushes: the values it pushes
+pub rec Counted {
+    pops:   u32;
+    pushes: u32;
+}

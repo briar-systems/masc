@@ -1,0 +1,597 @@
+use masc.codec;
+use masc.core.config;
+use masc.core.effect;
+use masc.core.field;
+use masc.core.fixup;
+use masc.core.footprint;
+use masc.core.operand;
+use masc.core.query;
+use masc.core.register;
+use masc.core.row;
+use masc.walk.api.Site;
+use masc.walk.memory.in_frame;
+use masc.walk.memory.off_unknown;
+use masc.walk.memory.symbolic;
+use masc.walk.model.Derived;
+use masc.walk.model.ENTRY;
+use masc.walk.model.Formed;
+use masc.walk.model.Forming;
+use masc.walk.model.Frame;
+use masc.walk.model.Held;
+use masc.walk.model.Moved;
+use masc.walk.model.NO_POINT;
+use masc.walk.model.Point;
+use masc.walk.model.Touch;
+use masc.walk.model.UNFORMED;
+use masc.walk.model.UNPLACED;
+use masc.walk.model.Walk;
+use masc.walk.registers.derive;
+use masc.walk.registers.number_bits;
+use masc.walk.registers.realigned;
+use masc.walk.registers.rebase;
+use masc.walk.registers.relation_row;
+use masc.walk.registers.row_index;
+use masc.walk.registers.row_or_none;
+use masc.walk.registers.secret_row;
+use masc.walk.registers.self_constant;
+use masc.walk.registers.shares;
+use masc.walk.registers.tainted;
+use masc.walk.registers.value_of;
+use masc.walk.registers.wide;
+use masc.walk.storage.stacked;
+use mink.model.reloc;
+use A: std.allocator;
+use std.collections.vector;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+
+# the registers `ins` writes as a stated function of what it reads into `w.derived`, with their inputs' secrecy under
+# `p`, and those it gives a known value into `w.moved`: each relation of its row, whose register written holds the one
+# it reads plus what an operand adds where no site fills it, as the base an access writes back, the value read's
+# (`value_of`) moved by the number where the relation states it and both are as wide as the stack pointer, a register
+# added to a number, a number shifted or negated added to a register, a number an immediate builds or the row fixes, a
+# number combined with an immediate, and the stack pointer's own change its effect states, its value before plus the delta's operand,
+# but where an operand names the stack pointer
+pub fun moves(w: *Walk, p: *Point, ins: *codec.Decoded, fp: *footprint.Footprint) err[A.Error] {
+    vector.truncate[Moved](?w.moved, 0);
+    vector.truncate[Derived](?w.derived, 0);
+    val e:      *effect.Effect = ins.inst.row.effect;
+    val values: operand.Values = operand.Values{at: ins.inst.values, len: ins.inst.count};
+    var i:      u32            = 0;
+    for (i < e.relations.len) {
+        val rel: *effect.Relation = ?e.relations.at[i];
+        i = i + 1;
+        # a number a site fills is no value until the link
+        if (relation_sited(w, rel)) { cnt; }
+        if (sel rel.holds.bytes) {
+            val err_realigned: err[A.Error] = realigned(w, p, ins, rel, rel.holds.bytes);
+            if (sel err_realigned.err) { ret err_realigned; }
+        }
+        val res_self: res[bool, A.Error] = self_constant(w, ins, rel);
+        if (sel res_self.err) { ret err[A.Error].err{res_self.err}; }
+        if (res_self.ok) {
+            if (sel rel.holds.offset) {
+                val off: effect.Offset = rel.holds.offset;
+                if (w.stack != effect.NO_ROW) {
+                    val opt_to: opt[u32] = relation_row(w, ins, rel);
+                    if (sel opt_to.some) {
+                        if (wide(w, opt_to.some)) {
+                            val res_pushed: res[usize, A.Error] = vector.push[Moved](?w.moved, Moved{row: opt_to.some, frame: Frame{known: true, offset: off.constant, number: true, root: effect.NO_ROW, version: ENTRY}});
+                            if (sel res_pushed.err) { ret err[A.Error].err{res_pushed.err}; }
+                        }
+                    }
+                }
+            }
+            cnt;
+        }
+        if (sel rel.holds.bytes || sel rel.holds.same) { cnt; }
+        if (sel rel.holds.number || sel rel.holds.fixed) {
+            val opt_number: opt[effect.Affine] = query.numbered(w.file, rel, values);
+            if (sel opt_number.none) { cnt; }
+            val opt_written: opt[u32] = row_index(w, opt_number.some.to);
+            if (sel opt_written.none) { cnt; }
+            val err_derived: err[A.Error] = derive(w, opt_written.some, false);
+            if (sel err_derived.err) { ret err_derived; }
+            if (w.stack != effect.NO_ROW && wide(w, opt_written.some)) {
+                val res_pushed: res[usize, A.Error] = vector.push[Moved](?w.moved, Moved{row: opt_written.some, frame: Frame{known: true, offset: opt_number.some.by, number: true, root: effect.NO_ROW, version: ENTRY}});
+                if (sel res_pushed.err) { ret err[A.Error].err{res_pushed.err}; }
+            }
+            cnt;
+        }
+        val opt_ends: opt[query.Ends] = query.ends(w.file, rel, values);
+        if (sel opt_ends.none) { cnt; }
+        val opt_row_index: opt[u32] = row_index(w, opt_ends.some.to);
+        val opt_from:      opt[u32] = row_index(w, opt_ends.some.from);
+        if (sel opt_row_index.none) { cnt; }
+        if (sel opt_from.none)      { cnt; }
+        var secret: bool = secret_row(w, p, opt_from.some);
+        if (opt_ends.some.added != register.NONE && tainted(w, p, opt_ends.some.added)) { secret = true; }
+        val err_derived: err[A.Error] = derive(w, opt_row_index.some, secret);
+        if (sel err_derived.err)                                                                 { ret err_derived; }
+        if (w.stack == effect.NO_ROW || !wide(w, opt_row_index.some) || !wide(w, opt_from.some)) { cnt; }
+        val f: Frame = value_of(w, p, opt_from.some);
+        if (!f.known) { cnt; }
+        if (sel rel.holds.combined) {
+            # a combination keeps a number a number and leaves anything else no value the walk knows
+            if (!f.number) { cnt; }
+            # a register narrower than 64 bits combines its own bits alone, as risc-v srli on rv32 shifts 32
+            var c:        effect.Combined = rel.holds.combined;
+            val opt_bits: opt[u64]        = number_bits(w, opt_row_index.some);
+            if (sel opt_bits.some) {
+                if (opt_bits.some < 64 && c.extend == 0) { c.extend = opt_bits.some::u8; }
+            }
+            val opt_combined: opt[i64] = query.combine(?c, values, f.offset);
+            if (sel opt_combined.none) { cnt; }
+            val res_combined: res[usize, A.Error] = vector.push[Moved](?w.moved, Moved{row: opt_row_index.some, frame: Frame{known: true, offset: opt_combined.some, number: true, root: effect.NO_ROW, version: ENTRY}});
+            if (sel res_combined.err) { ret err[A.Error].err{res_combined.err}; }
+            cnt;
+        }
+        if (opt_ends.some.added != register.NONE) {
+            # register plus register, the added one shifted and negated as the relation states: an offset from a
+            # register plus a number, or two numbers. a shift or a negation moves only a number
+            if (!sel rel.holds.offset) { cnt; }
+            val o:         effect.Offset = rel.holds.offset;
+            val opt_added: opt[u32]      = row_index(w, opt_ends.some.added);
+            if (sel opt_added.none)       { cnt; }
+            if (!wide(w, opt_added.some)) { cnt; }
+            val opt_bits: opt[u64] = query.shift_bits(?o, values);
+            if (sel opt_bits.none) { cnt; }
+            val g:      Frame = value_of(w, p, opt_added.some);
+            val scaled: bool  = opt_bits.some != 0 || o.negated;
+            if (scaled && !g.number)    { cnt; }
+            if (!f.number && !g.number) { cnt; }
+            var by: u64 = g.offset::u64 << opt_bits.some;
+            if (o.negated) { by = 0 - by; }
+            var sum: Frame = f;
+            if (f.number) { sum = g; }
+            sum.offset = (f.offset::u64 + by + o.constant::u64)::i64;
+            val res_summed: res[usize, A.Error] = vector.push[Moved](?w.moved, Moved{row: opt_row_index.some, frame: sum});
+            if (sel res_summed.err) { ret err[A.Error].err{res_summed.err}; }
+            cnt;
+        }
+        val opt_affine: opt[effect.Affine] = query.affine(w.file, rel, values);
+        if (sel opt_affine.none) { cnt; }
+        var moved: Frame = f;
+        moved.offset = f.offset + opt_affine.some.by;
+        val res_pushed: res[usize, A.Error] = vector.push[Moved](?w.moved, Moved{row: opt_row_index.some, frame: moved});
+        if (sel res_pushed.err) { ret err[A.Error].err{res_pushed.err}; }
+    }
+    if (w.stack == effect.NO_ROW) { ret err[A.Error].ok{}; }
+    val st: effect.Stack = fp.stack;
+    if (sel st.delta) {
+        val f:      Frame = p.frames.data[w.stack];
+        var bytes:  i64   = st.delta.bytes::i64;
+        var known:  bool  = stacked(w, f);
+        var stated: bool  = true;
+        var secret: bool  = secret_row(w, p, w.stack);
+        if (st.delta.operand != field.NO_OPERAND) {
+            known  = false;
+            stated = false;
+            if (st.delta.operand::u32 < ins.inst.count) {
+                val v: operand.Value = ins.inst.values[st.delta.operand];
+                if (sel v.immediate) {
+                    bytes  = bytes + v.immediate;
+                    known  = stacked(w, f);
+                    stated = true;
+                }
+                or (sel v.register) {
+                    secret = secret || tainted(w, p, v.register);
+                    stated = true;
+                }
+            }
+        }
+        # an operand naming the stack pointer may write it from data, as x86 `pop rsp`
+        var op: u32 = 0;
+        for (stated && op < ins.inst.count) {
+            val v: operand.Value = ins.inst.values[op];
+            if (sel v.register) {
+                val opt_row_index: opt[u32] = row_index(w, v.register);
+                if (sel opt_row_index.some) {
+                    val res_sharing: res[bool, A.Error] = shares(w, opt_row_index.some, w.stack);
+                    if (sel res_sharing.err) { ret err[A.Error].err{res_sharing.err}; }
+                    if (res_sharing.ok)      { stated = false; }
+                }
+            }
+            op = op + 1;
+        }
+        if (stated) {
+            val err_derived: err[A.Error] = derive(w, w.stack, secret);
+            if (sel err_derived.err) { ret err_derived; }
+        }
+        if (known) {
+            val res_pushed: res[usize, A.Error] = vector.push[Moved](?w.moved, Moved{row: w.stack, frame: Frame{known: true, offset: f.offset + bytes, number: false, root: w.stack, version: f.version}});
+            if (sel res_pushed.err) { ret err[A.Error].err{res_pushed.err}; }
+        }
+    }
+    ret err[A.Error].ok{};
+}
+
+# the bytes access width `width` covers, 0 when the walk does not know them: a width scaling with a quantity, or a
+# count no element fixes
+fun bytes_of(width: *effect.Width) u64 {
+    val count: effect.Count = width.count;
+    if (!sel count.one || width.element.per != 0 || width.element.fixed == 0) { ret 0; }
+    ret (width.element.fixed::u64 + 7) / 8;
+}
+
+# the bytes access `acc` of `ins` covers under `p`, 0 when the walk does not know them: its width's where that is
+# fixed, and for one counted by a register, the elements the set's configuration hooks say the state in force fixes
+# exactly (`config.Hooks.counted`) times its element, as a risc-v unit-stride load under the vl vsetivli set
+pub fun access_bytes(w: *Walk, p: *Point, ins: *codec.Decoded, acc: *effect.Access) u64 {
+    val fixed: u64 = bytes_of(?acc.width);
+    if (fixed != 0) { ret fixed; }
+    val count: effect.Count  = acc.width.count;
+    val hooks: *config.Hooks = w.code.set.config;
+    if (!sel count.register || hooks == nil)                                                            { ret 0; }
+    if (acc.width.element.per != 0 || acc.width.element.fixed == 0 || acc.width.element.fixed % 8 != 0) { ret 0; }
+    val held: opt[config.State] = p.config;
+    if (sel held.none) { ret 0; }
+    val opt_counted: opt[u64] = hooks.counted(held.some, ins.inst.row, operand.Values{at: ins.inst.values, len: ins.inst.count}, w.ctx);
+    if (sel opt_counted.none) { ret 0; }
+    ret opt_counted.some * (acc.width.element.fixed::u64 / 8);
+}
+
+# the extent an address of `ins` touches, from the operand that is or holds it plus the immediates of the further
+# operands `forming` names, or the register row `base` when none, plus the access's own `offset`, named off the stack
+# pointer when the walk knows that register's offset from it, or off a symbol's address when the sites place it there
+# (`address_formed`), as a high part the operand's register holds and the low part a site fills in a further operand
+# complete (`completed`), as risc-v's and aarch64's loads through a got slot. an address a register adds to, as a memory operand's index, a further operand that is no
+# immediate, as a risc-v stride, or an index the access states with `indexed`, as xlat's al, is placed off its base
+# register's value at an offset the walk does not know, and off no symbol. a memory operand written back after the
+# access is at its base alone. one a site fills that the sites do not place, whose number is no address until the link,
+# is placed nowhere
+pub fun placed(w: *Walk, p: *Point, ins: *codec.Decoded, op: u8, base: u32, forming: operand.Positions, offset: i64, length: u64, indexed: bool, touch: *Touch) {
+    touch.operand   = field.NO_OPERAND;
+    touch.at        = UNPLACED;
+    touch.at.offset = offset;
+    touch.at.length = length;
+    var formed:  Formed = UNFORMED;
+    var high:    Formed = UNFORMED;
+    var sited:   bool   = false;
+    var added:   i64    = 0;
+    var unbound: bool   = indexed;
+    if (op != field.NO_OPERAND && op::u32 < ins.inst.count) {
+        val v: operand.Value = ins.inst.values[op];
+        sited = has_site(w, op);
+        if (sel v.memory) {
+            touch.operand = op;
+            val m: operand.Address = v.memory;
+            if (m.mode != operand.POSTINDEX && m.mode != operand.POSTINDEX_REGISTER) {
+                touch.at.offset = touch.at.offset + m.disp;
+                if (m.index != register.NONE) { unbound = true; }
+            }
+            val opt_row: opt[u32] = row_index(w, m.base);
+            if (sel opt_row.some) { touch.at.base = opt_row.some; }
+            formed = address_formed(w, p, ins, op);
+        }
+        or (sel v.register) {
+            val opt_row: opt[u32] = row_index(w, v.register);
+            if (sel opt_row.some) {
+                touch.at.base = opt_row.some;
+                formed        = whole_of(p.formed.data[opt_row.some]);
+                high          = p.formed.data[opt_row.some];
+            }
+        }
+        or (sel v.relative) { formed = address_formed(w, p, ins, op); }
+        var k: u32 = 0;
+        for (k < ins.inst.count && k < 32) {
+            if ((forming & (1::u32 << k)) != 0) {
+                val f:           operand.Value = ins.inst.values[k];
+                val opt_site_at: opt[*Site]    = site_at(w, k::u8);
+                if (sel opt_site_at.some) {
+                    sited  = true;
+                    formed = completed(w, high, opt_site_at.some);
+                    high   = UNFORMED;
+                }
+                or (sel f.immediate) {
+                    touch.at.offset = touch.at.offset + f.immediate;
+                    added           = added + f.immediate;
+                }
+                or { unbound = true; }
+            }
+            k = k + 1;
+        }
+    }
+    or {
+        touch.at.base = base;
+        if (base != effect.NO_ROW) { formed = whole_of(p.formed.data[base]); }
+    }
+    if (unbound) { formed = UNFORMED; }
+    touch.row     = touch.at.base;
+    touch.rebased = 0;
+    if (formed.piece == fixup.WHOLE) {
+        touch.at  = Held{base: effect.NO_ROW, version: ENTRY, symbol: formed.symbol, slot: formed.slot, offset: formed.offset + offset + added, length: length, indexed: false, apart: false};
+        touch.row = effect.NO_ROW;
+        ret;
+    }
+    if (sited) {
+        touch.at.base = effect.NO_ROW;
+        touch.row     = effect.NO_ROW;
+    }
+    if (touch.at.base != effect.NO_ROW) {
+        val h: Held = rebase(w, p, touch.at.base, touch.at.offset, touch.at.length);
+        touch.rebased = h.offset - touch.at.offset;
+        touch.at      = h;
+    }
+    if (unbound) {
+        if (!anchored(w, touch)) { off_unknown(?touch.at); }
+        touch.rebased = 0;
+    }
+}
+
+# touch `t`, whose address a register decides the offset of, placed within the stated frame local its base's value
+# points into, known only to lie within it, as an offset off a base stays within its object and a local is one object.
+# both the base's value and the address before the register adds to it must lie within the one local, off its origin, as a base the
+# stack pointer holds points at no one object and a displacement may lead off its base's. false where they do not,
+# which leaves it to `off_unknown`
+fun anchored(w: *Walk, t: *Touch) bool {
+    if (w.objects.len == 0 || !in_frame(w, ?t.at)) { ret false; }
+    val from: i64   = t.rebased;
+    val at:   i64   = t.at.offset;
+    var i:    usize = 0;
+    for (i < w.objects.len) {
+        val x: *Held = ?w.objects.data[i];
+        if (x.version == t.at.version && from >= x.offset && from < x.offset + x.length::i64 && at >= x.offset && at < x.offset + x.length::i64) {
+            t.at = Held{base: w.stack, version: x.version, symbol: operand.NO_SYMBOL, slot: false, offset: x.offset, length: x.length, indexed: false, apart: false, within: true};
+            ret true;
+        }
+        i = i + 1;
+    }
+    ret false;
+}
+
+# the operand of the row decoded that operand `op` of the instruction walked as it was written names, field.NO_OPERAND for
+# none: a caller names an operand of the instruction it built, which the builder may have compressed, as an access
+# seed on `sd`'s base names `c.sdsp`'s sp
+pub fun built(w: *Walk, op: u8) u8 {
+    if (op::u32 >= operand.MAX_OPERANDS) { ret field.NO_OPERAND; }
+    ret w.written[op];
+}
+
+# the site the caller states for operand `op` of the row decoded of the instruction walked, none for none
+fun site_at(w: *Walk, op: u8) opt[*Site] {
+    val at: usize = w.at;
+    if (at >= w.sited.len) { ret opt[*Site].none{}; }
+    var i: u32 = w.sited.data[at];
+    for (i != NO_POINT && i < w.code.sites.len) {
+        val st: *Site = ?w.code.sites.at[i];
+        if (st.at != at::u64)           { ret opt[*Site].none{}; }
+        if (built(w, st.operand) == op) { ret opt[*Site].some{st}; }
+        i = i + 1;
+    }
+    ret opt[*Site].none{};
+}
+
+# whether a site fills operand `op` of the instruction walked
+fun has_site(w: *Walk, op: u8) bool {
+    val opt_site_at: opt[*Site] = site_at(w, op);
+    ret sel opt_site_at.some;
+}
+
+# the capabilities of the relocation kind site `st`'s fixup kind is bound to on the architecture the walk runs under,
+# none for a kind bound to none there, as a local kind
+fun site_caps(w: *Walk, st: *Site) opt[reloc.Caps] {
+    if (w.arch == nil) { ret opt[reloc.Caps].none{}; }
+    val all: fixup.Bindings = w.code.set.bindings;
+    var i:   u32            = 0;
+    for (i < all.len) {
+        val b: *fixup.Binding = ?all.at[i];
+        if (b.fixup == st.fixup && fixup.binds(b, w.arch)) { ret opt[reloc.Caps].some{reloc.caps(b.kind)}; }
+        i = i + 1;
+    }
+    ret opt[reloc.Caps].none{};
+}
+
+# `f` when it is a symbol's address, else UNFORMED
+fun whole_of(f: Formed) Formed {
+    if (f.piece == fixup.WHOLE) { ret f; }
+    ret UNFORMED;
+}
+
+# whether `x` and `y` hold one part of one address
+pub fun same_form(x: *Formed, y: *Formed) bool {
+    ret x.piece == y.piece && x.symbol == y.symbol && x.offset == y.offset && x.slot == y.slot && x.partnered == y.partnered && x.site == y.site;
+}
+
+# what the operand site `st` fills holds of its symbol's address alone, by the part its fixup kind holds: the address,
+# a high part, or UNFORMED for a low part, which completes a high one, or a kind the set states no part of
+fun site_formed(w: *Walk, st: *Site) Formed {
+    if (st.symbol == operand.NO_SYMBOL) { ret UNFORMED; }
+    val piece:    fixup.Piece     = fixup.piece_of(w.code.set.parts, st.fixup);
+    val opt_caps: opt[reloc.Caps] = site_caps(w, st);
+    if (sel opt_caps.none) { ret UNFORMED; }
+    val slot: bool = (opt_caps.some & reloc.GOT) != 0;
+    if (piece == fixup.WHOLE) { ret Formed{piece: fixup.WHOLE, symbol: st.symbol, offset: st.addend, slot: slot, partnered: false, site: 0}; }
+    if (piece == fixup.HIGH) {
+        val partnered: bool = (opt_caps.some & reloc.PC) != 0 && (opt_caps.some & reloc.PAGE) == 0;
+        ret Formed{piece: fixup.HIGH, symbol: st.symbol, offset: st.addend, slot: slot, partnered: partnered, site: st.at};
+    }
+    ret UNFORMED;
+}
+
+# the address high part `high` and the low part site `st` fills make, UNFORMED unless they are of one address: a low
+# part naming a partner completes the high part its partner's instruction formed, and any other one of the same symbol,
+# addend and slot that no partner completes
+fun completed(w: *Walk, high: Formed, st: *Site) Formed {
+    if (high.piece != fixup.HIGH || fixup.piece_of(w.code.set.parts, st.fixup) != fixup.LOW) { ret UNFORMED; }
+    val opt_caps: opt[reloc.Caps] = site_caps(w, st);
+    if (sel opt_caps.none) { ret UNFORMED; }
+    if ((opt_caps.some & reloc.PARTNER) != 0) {
+        if (!high.partnered || high.site != st.partner) { ret UNFORMED; }
+    }
+    or {
+        val slot: bool = (opt_caps.some & reloc.GOT) != 0;
+        if (high.partnered || high.symbol != st.symbol || high.offset != st.addend || high.slot != slot) { ret UNFORMED; }
+    }
+    ret Formed{piece: fixup.WHOLE, symbol: high.symbol, offset: high.offset, slot: high.slot, partnered: false, site: 0};
+}
+
+# the symbol's address the address operand `op` of `ins` forms under `p`, UNFORMED for none the sites place: a site of
+# the address whole in a relative operand or an address of no base, as a rip-relative or absolute one, a site of a
+# low part added to a base register holding its high part, or a base register holding an address plus a displacement
+# no site fills. an address with an index or written back after the access is placed by no symbol
+fun address_formed(w: *Walk, p: *Point, ins: *codec.Decoded, op: u8) Formed {
+    if (op == field.NO_OPERAND || op::u32 >= ins.inst.count) { ret UNFORMED; }
+    val v:           operand.Value = ins.inst.values[op];
+    val opt_site_at: opt[*Site]    = site_at(w, op);
+    if (sel v.relative) {
+        if (sel opt_site_at.some) { ret whole_of(site_formed(w, opt_site_at.some)); }
+        ret UNFORMED;
+    }
+    if (!sel v.memory) { ret UNFORMED; }
+    val m: operand.Address = v.memory;
+    if (m.index != register.NONE)                                                                { ret UNFORMED; }
+    if (m.mode != operand.OFFSET && m.mode != operand.PREINDEX && m.mode != operand.RELATIVE_PC) { ret UNFORMED; }
+    if (m.base == register.NONE || m.mode == operand.RELATIVE_PC) {
+        if (sel opt_site_at.some) { ret whole_of(site_formed(w, opt_site_at.some)); }
+        ret UNFORMED;
+    }
+    val opt_row: opt[u32] = row_index(w, m.base);
+    if (sel opt_row.none) { ret UNFORMED; }
+    var f: Formed = p.formed.data[opt_row.some];
+    if (sel opt_site_at.some)   { ret completed(w, f, opt_site_at.some); }
+    if (f.piece != fixup.WHOLE) { ret UNFORMED; }
+    f.offset = f.offset + m.disp;
+    ret f;
+}
+
+# the register a relation of `ins` writes, register.NONE for none it names
+fun related_to(w: *Walk, ins: *codec.Decoded, rel: *effect.Relation) register.Id {
+    if (sel rel.to.operand) {
+        if (rel.to.operand::u32 >= ins.inst.count) { ret register.NONE; }
+        val v: operand.Value = ins.inst.values[rel.to.operand];
+        if (sel v.register) { ret v.register; }
+        ret register.NONE;
+    }
+    if (sel rel.to.row) {
+        if (rel.to.row >= w.file.register_count) { ret register.NONE; }
+        ret register.id_of(?w.file.registers[rel.to.row]);
+    }
+    ret register.NONE;
+}
+
+# what relation `rel` of `ins` leaves its register holding of a symbol's address under `p`: what a site of the operand
+# it forms its value from holds, the address a lea's operand forms, a low part a site fills added to the high part its
+# register holds, or an address its register holds plus a number no site fills, as a copy or an add of an immediate
+fun relation_formed(w: *Walk, p: *Point, ins: *codec.Decoded, rel: *effect.Relation) Formed {
+    if (sel rel.holds.formed) {
+        val opt_site_at: opt[*Site] = site_at(w, rel.holds.formed);
+        if (sel opt_site_at.some) { ret site_formed(w, opt_site_at.some); }
+        ret UNFORMED;
+    }
+    if (sel rel.holds.number) {
+        val opt_site: opt[*Site] = site_at(w, rel.holds.number.operand);
+        if (sel opt_site.some) { ret site_formed(w, opt_site.some); }
+        ret UNFORMED;
+    }
+    if (!sel rel.holds.offset) { ret UNFORMED; }
+    val o: effect.Offset = rel.holds.offset;
+    if (sel o.from.base) { ret whole_of(address_formed(w, p, ins, o.from.base)); }
+    var from: register.Id = register.NONE;
+    if (sel o.from.operand) {
+        if (o.from.operand::u32 < ins.inst.count) {
+            val v: operand.Value = ins.inst.values[o.from.operand];
+            if (sel v.register) { from = v.register; }
+        }
+    }
+    or (sel o.from.row) {
+        if (o.from.row < w.file.register_count) { from = register.id_of(?w.file.registers[o.from.row]); }
+    }
+    val opt_src: opt[u32] = row_index(w, from);
+    if (sel opt_src.none) { ret UNFORMED; }
+    var f: Formed = p.formed.data[opt_src.some];
+    if (sel o.by.immediate) {
+        val opt_site_at: opt[*Site] = site_at(w, o.by.immediate);
+        if (sel opt_site_at.some) {
+            val values: operand.Values = operand.Values{at: ins.inst.values, len: ins.inst.count};
+            if (o.negated || !query.unshifted(?o, values) || o.constant != 0) { ret UNFORMED; }
+            ret completed(w, f, opt_site_at.some);
+        }
+    }
+    if (f.piece != fixup.WHOLE) { ret UNFORMED; }
+    val values:     operand.Values     = operand.Values{at: ins.inst.values, len: ins.inst.count};
+    val opt_affine: opt[effect.Affine] = query.affine(w.file, rel, values);
+    if (sel opt_affine.none) { ret UNFORMED; }
+    f.offset = f.offset + opt_affine.some.by;
+    ret f;
+}
+
+# whether a site fills an operand relation `rel` adds, starts from or builds its number from, whose number is no value
+# until the link
+pub fun relation_sited(w: *Walk, rel: *effect.Relation) bool {
+    if (sel rel.holds.number)   { ret has_site(w, rel.holds.number.operand); }
+    if (sel rel.holds.combined) { ret has_site(w, rel.holds.combined.operand); }
+    if (!sel rel.holds.offset)  { ret false; }
+    val o: effect.Offset = rel.holds.offset;
+    if (sel o.by.immediate) {
+        if (has_site(w, o.by.immediate)) { ret true; }
+    }
+    if (sel o.by.displacement) {
+        if (has_site(w, o.by.displacement)) { ret true; }
+    }
+    if (sel o.from.base) {
+        if (has_site(w, o.from.base)) { ret true; }
+    }
+    ret false;
+}
+
+# the row of the one register operand `ins` writes, none for none or more than one
+fun written_row(w: *Walk, ins: *codec.Decoded, fp: *footprint.Footprint) opt[u32] {
+    val r:     *operand.Operand = ins.inst.row.operands.at;
+    var found: u32              = effect.NO_ROW;
+    var count: u32              = 0;
+    var op:    u32              = 0;
+    for (op < ins.inst.count) {
+        val v: operand.Value = ins.inst.values[op];
+        if (sel v.register) {
+            if ((fp.roles.at[op] & operand.WRITE) != 0) {
+                count = count + 1;
+                found = row_or_none(w, v.register);
+            }
+        }
+        op = op + 1;
+    }
+    if (count != 1 || found == effect.NO_ROW) { ret opt[u32].none{}; }
+    ret opt[u32].some{found};
+}
+
+# the registers `ins` gives a symbol's address or a part of one under `p` into `w.forming`: each its row's relations
+# write as wide as the stack pointer, and the one register a load of a got slot alone writes, which takes the slot's
+# symbol's address. read where the instruction starts, once `w.touches` holds its touches
+pub fun formings(w: *Walk, p: *Point, ins: *codec.Decoded, fp: *footprint.Footprint) err[A.Error] {
+    vector.truncate[Forming](?w.forming, 0);
+    if (w.code.sites.len == 0) { ret err[A.Error].ok{}; }
+    val e: *effect.Effect = ins.inst.row.effect;
+    var i: u32            = 0;
+    for (i < e.relations.len) {
+        val rel:     *effect.Relation = ?e.relations.at[i];
+        val opt_row: opt[u32]         = row_index(w, related_to(w, ins, rel));
+        if (sel opt_row.some) {
+            if (wide(w, opt_row.some)) {
+                val f: Formed = relation_formed(w, p, ins, rel);
+                if (f.piece != fixup.NO_PIECE) {
+                    val res_pushed: res[usize, A.Error] = vector.push[Forming](?w.forming, Forming{row: opt_row.some, formed: f});
+                    if (sel res_pushed.err) { ret err[A.Error].err{res_pushed.err}; }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    if (w.forming.len != 0 || w.touches.len != 1) { ret err[A.Error].ok{}; }
+    val t: *Touch = ?w.touches.data[0];
+    if (!t.reads || t.writes || !symbolic(?t.at) || !t.at.slot || t.at.offset != 0) { ret err[A.Error].ok{}; }
+    val opt_row: opt[u32] = written_row(w, ins, fp);
+    if (sel opt_row.some) {
+        if (wide(w, opt_row.some)) {
+            val f:          Formed              = Formed{piece: fixup.WHOLE, symbol: t.at.symbol, offset: 0, slot: false, partnered: false, site: 0};
+            val res_pushed: res[usize, A.Error] = vector.push[Forming](?w.forming, Forming{row: opt_row.some, formed: f});
+            if (sel res_pushed.err) { ret err[A.Error].err{res_pushed.err}; }
+        }
+    }
+    ret err[A.Error].ok{};
+}

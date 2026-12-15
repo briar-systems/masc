@@ -1,0 +1,456 @@
+use masc.codec;
+use masc.core.config;
+use masc.core.effect;
+use masc.core.footprint;
+use masc.core.operand;
+use masc.core.quantity;
+use masc.core.register;
+use masc.core.row;
+use masc.walk.access.reads_secret;
+use masc.walk.address.formings;
+use masc.walk.address.moves;
+use masc.walk.api.Call;
+use masc.walk.banks.reach_banks;
+use masc.walk.banks.store_bytes;
+use masc.walk.banks.storing;
+use masc.walk.banks.valued_of;
+use masc.walk.calls.modeled;
+use masc.walk.memory.everywhere;
+use masc.walk.memory.everywhere_typed;
+use masc.walk.memory.exact;
+use masc.walk.memory.gather;
+use masc.walk.memory.hold;
+use masc.walk.memory.in_frame;
+use masc.walk.memory.is_private;
+use masc.walk.memory.keep_private;
+use masc.walk.memory.located;
+use masc.walk.memory.may_alias;
+use masc.walk.memory.memory_secret;
+use masc.walk.memory.privately_apart;
+use masc.walk.memory.unpublish;
+use masc.walk.model.ALIGNED;
+use masc.walk.model.ENTRY;
+use masc.walk.model.Frame;
+use masc.walk.model.Held;
+use masc.walk.model.MAX_BANKS;
+use masc.walk.model.Moving;
+use masc.walk.model.NO_BANK;
+use masc.walk.model.NO_PARTS;
+use masc.walk.model.Parts;
+use masc.walk.model.Point;
+use masc.walk.model.Saved;
+use masc.walk.model.Slotted;
+use masc.walk.model.Touch;
+use masc.walk.model.UNFORMED;
+use masc.walk.model.UNKNOWN;
+use masc.walk.model.Walk;
+use masc.walk.numbers.narrowed;
+use masc.walk.pointers.inlined;
+use masc.walk.pointers.wrote;
+use masc.walk.points.bit_of;
+use masc.walk.points.same;
+use masc.walk.points.set_bit;
+use masc.walk.publication.publish;
+use masc.walk.registers.bank_bytes;
+use masc.walk.registers.bank_of;
+use masc.walk.registers.low_bits;
+use masc.walk.registers.row_bytes;
+use masc.walk.registers.row_index;
+use masc.walk.registers.set_bank;
+use masc.walk.registers.set_row;
+use masc.walk.registers.stored;
+use masc.walk.registers.tainted;
+use masc.walk.registers.value_of;
+use masc.walk.registers.wide;
+use masc.walk.registers.written_secret;
+use A: std.allocator;
+use std.collections.vector;
+use std.math.bits;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+
+# what `ins` leaves secret, applied to `p` from what it reads under `r`, the state its before-side declassify points lift
+# or `p` itself: its writes take whether anything it reads is secret, but a register `moves`
+# derives, which takes its inputs', in every row overlapping a register written, a row the write leaves part of keeping
+# that part's old secret, and its stores hold the extent they write. a store through a memory operand whose data is
+# several register operands of one width that together cover its extent, as aarch64 stp, writes them in operand order
+# at ascending addresses, so each part takes its own register's secret (`Parts`), and a load of the same shape leaves
+# each register what its own part holds. a register written holds no known offset from the
+# stack pointer after it but where `moves` gives one. a call, whose callee the walk does not read, leaves every register
+# and every address secret when anything is, and no register of a known offset, unless `model` states its callee, as
+# `modeled` applies with `joined` its join and `followed` whether its results follow arguments holding no secret. a
+# tail call through a model leaves what its callee does, so its results are the callee's when the walk holds them
+pub fun apply(w: *Walk, p: *Point, r: *Point, at: usize, ins: *codec.Decoded, fp: *footprint.Footprint, value: bool, model: *Call, joined: bool, followed: bool) err[A.Error] {
+    val version: u64   = at::u64 * 2 + 1;
+    var data:    Parts = NO_PARTS;
+    var store:   usize = w.touches.len;
+    var loaded:  Parts = NO_PARTS;
+    var split:   bool  = false;
+    var t_at:    usize = 0;
+    for (t_at < w.touches.len) {
+        val t: *Touch = ?w.touches.data[t_at];
+        if (t.writes && store == w.touches.len) {
+            val d: Parts = parts_of(w, r, ins, fp, operand.READ, t.row);
+            if (splits(?d, t)) {
+                data  = d;
+                store = t_at;
+            }
+        }
+        if (t.reads && !t.writes && !split) { loaded = parts_of(w, r, ins, fp, operand.WRITE, t.row); }
+        if (t.reads && !t.writes && !split && splits(?loaded, t)) {
+            var n: u32 = 0;
+            for (n < loaded.count) {
+                var part: Touch = @t;
+                part.at.offset   = t.at.offset + (n::u64 * loaded.bytes)::i64;
+                part.at.length   = loaded.bytes;
+                loaded.secret[n] = reads_secret(w, r, ?part);
+                n                = n + 1;
+            }
+            split = true;
+        }
+        t_at = t_at + 1;
+    }
+    val opt_spill:       opt[Moving]  = moving(w, p, ins, fp, true);
+    var opt_reload:      opt[Slotted] = opt[Slotted].none{};
+    val opt_loaded_slot: opt[Moving]  = moving(w, p, ins, fp, false);
+    if (sel opt_loaded_slot.some) { opt_reload = slot_value(p, opt_loaded_slot.some); }
+    val err_carried: err[A.Error] = reslot(w, p, at, opt_spill);
+    if (sel err_carried.err) { ret err_carried; }
+    val err_moved: err[A.Error] = moves(w, r, ins, fp);
+    if (sel err_moved.err) { ret err_moved; }
+    val err_formed: err[A.Error] = formings(w, p, ins, fp);
+    if (sel err_formed.err) { ret err_formed; }
+    if (model != nil) {
+        val err_saving: err[A.Error] = save_stack(w, p);
+        if (sel err_saving.err) { ret err_saving; }
+    }
+    # what each bank a write reaches holds after it, read under `p` before any row of it changes: nothing but what the
+    # writes leave where one kills the bank's top row, as eax's write zeroes the rest of rax, else what it held, each row
+    # written taking the bytes its relation states or, by no relation, every byte secret where its value is
+    var after_bytes: [MAX_BANKS]u8;
+    var reached:     u64 = 0;
+    var i:           u32 = 0;
+    for (i < w.file.register_count) {
+        val slot: u32  = bank_of(w, i);
+        val hits: bool = bit_of(fp.written.data, i) || bit_of(fp.clobbers.data, i);
+        if (slot == NO_BANK && hits && (w.file.registers[i].flags & register.ZERO) == 0) {
+            # a write through a row held whole, as a tuple's, reaches each banked row sharing storage with it as the
+            # rule for rows held whole states: killed rows take its secrecy, the others add it
+            val err_reach: err[A.Error] = reach_banks(w, p, fp, i, written_secret(w, i, value), ?after_bytes[0], ?reached);
+            if (sel err_reach.err) { ret err_reach; }
+        }
+        if (slot != NO_BANK && hits) {
+            if ((reached & (1::u64 << slot::u64)) == 0) {
+                reached = reached | (1::u64 << slot::u64);
+                var start: u64 = bank_bytes(w, p, slot);
+                if (footprint.kills(fp, register.id_of(?w.file.registers[w.banks.data[slot].top]))) { start = 0; }
+                after_bytes[slot] = start::u8;
+            }
+            var secret: bool = written_secret(w, i, value);
+            if (split) {
+                var n: u32 = 0;
+                for (n < loaded.count) {
+                    if (loaded.rows[n] == i) { secret = loaded.secret[n]; }
+                    n = n + 1;
+                }
+            }
+            var bytes: u64 = 0;
+            if (secret) { bytes = low_bits(w.lanes.data[i].width::u64); }
+            val opt_valued: opt[u64] = valued_of(w, i);
+            if (!bit_of(fp.clobbers.data, i)) {
+                if (sel opt_valued.some) { bytes = opt_valued.some; }
+            }
+            after_bytes[slot] = ((after_bytes[slot]::u64 & ~row_bytes(w, i)) | ((bytes << w.lanes.data[i].at::u64) & row_bytes(w, i)))::u8;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    for (i < w.file.register_count) {
+        val written: bool = bit_of(fp.written.data, i) || bit_of(fp.clobbers.data, i);
+        # a write through a register reading zero is discarded
+        if (written && (w.file.registers[i].flags & register.ZERO) == 0) {
+            var secret: bool = written_secret(w, i, value);
+            if (split) {
+                var n: u32 = 0;
+                for (n < loaded.count) {
+                    if (loaded.rows[n] == i) { secret = loaded.secret[n]; }
+                    n = n + 1;
+                }
+            }
+            val res_span: res[register.Span, A.Error] = register.overlapping(?w.overlaps, i);
+            if (sel res_span.err) { ret err[A.Error].err{res_span.err}; }
+            var k: u32 = 0;
+            for (k < res_span.ok.count) {
+                val o:   u32                = w.overlaps.rows.data[res_span.ok.first + k];
+                val row: *register.Register = ?w.file.registers[o];
+                if (stored(w, o)) {
+                    if (footprint.kills(fp, register.id_of(row))) { set_bit(p.taint.data, o, secret); }
+                    or (secret)                                   { set_bit(p.taint.data, o, true); }
+                    p.versions.data[o] = version;
+                    p.frames.data[o]   = UNKNOWN;
+                    p.formed.data[o]   = UNFORMED;
+                }
+                k = k + 1;
+            }
+        }
+        i = i + 1;
+    }
+    var slot: u32 = 0;
+    for (slot < w.banks.len::u32) {
+        if ((reached & (1::u64 << slot::u64)) != 0) { set_bank(w, p, slot, after_bytes[slot]::u64); }
+        slot = slot + 1;
+    }
+    var m: usize = 0;
+    for (m < w.moved.len) {
+        p.frames.data[w.moved.data[m].row] = narrowed(w, w.moved.data[m].row, w.moved.data[m].frame);
+        m                                  = m + 1;
+    }
+    m = 0;
+    for (m < w.forming.len) {
+        p.formed.data[w.forming.data[m].row] = w.forming.data[m].formed;
+        m                                    = m + 1;
+    }
+    if (sel opt_reload.some) {
+        if (sel opt_loaded_slot.some) { p.frames.data[opt_loaded_slot.some.row] = opt_reload.some.frame; }
+    }
+    var k: usize = 0;
+    for (k < w.touches.len) {
+        val t: *Touch = ?w.touches.data[k];
+        if (t.writes && value && k == store) {
+            var n: u32 = 0;
+            for (n < data.count) {
+                var part: Held = t.at;
+                part.offset = t.at.offset + (n::u64 * data.bytes)::i64;
+                part.length = data.bytes;
+                if (exact(?part) && in_frame(w, ?part)) {
+                    val err_wrote: err[A.Error] = gather(?p.written, part);
+                    if (sel err_wrote.err) { ret err_wrote; }
+                }
+                if (data.secret[n]) {
+                    unpublish(w, p, ?part);
+                    val err_held: err[A.Error] = hold(w, p, part);
+                    if (sel err_held.err) { ret err_held; }
+                }
+                or (exact(?part)) {
+                    val err_made: err[A.Error] = publish(p, part);
+                    if (sel err_made.err) { ret err_made; }
+                }
+                n = n + 1;
+            }
+        }
+        or (t.writes && storing(w, t)) {
+            val err_stored: err[A.Error] = store_bytes(w, p, t);
+            if (sel err_stored.err) { ret err_stored; }
+        }
+        or (t.writes && value) {
+            val err_wrote: err[A.Error] = wrote(w, p, t);
+            if (sel err_wrote.err) { ret err_wrote; }
+            unpublish(w, p, ?t.at);
+            if (!located(?t.at)) { everywhere_typed(w, p); }
+            or {
+                val err_held: err[A.Error] = hold(w, p, t.at);
+                if (sel err_held.err) { ret err_held; }
+            }
+        }
+        or (t.writes && exact(?t.at)) {
+            val err_wrote: err[A.Error] = wrote(w, p, t);
+            if (sel err_wrote.err) { ret err_wrote; }
+            val err_made: err[A.Error] = publish(p, t.at);
+            if (sel err_made.err) { ret err_made; }
+        }
+        or (t.writes && t.ranged) {
+            val err_wrote: err[A.Error] = wrote(w, p, t);
+            if (sel err_wrote.err) { ret err_wrote; }
+        }
+        k = k + 1;
+    }
+    if (model != nil) {
+        val err_made: err[A.Error] = modeled(w, p, version, model, joined, followed);
+        if (sel err_made.err) { ret err_made; }
+    }
+    or (fp.control.transfer == effect.CALL) {
+        var secret: bool  = memory_secret(w, p);
+        var word:   usize = 0;
+        for (word < w.words) {
+            if (p.taint.data[word] != 0) { secret = true; }
+            word = word + 1;
+        }
+        i = 0;
+        for (i < w.file.register_count) {
+            if (stored(w, i)) {
+                if (secret) { set_row(w, p, i, 0xFFFF_FFFF_FFFF_FFFF, true); }
+                p.versions.data[i] = version;
+                p.frames.data[i]   = UNKNOWN;
+                p.formed.data[i]   = UNFORMED;
+            }
+            i = i + 1;
+        }
+        if (secret) {
+            everywhere(p);
+            keep_private(w, p);
+        }
+    }
+    val hooks: *config.Hooks = w.code.set.config;
+    if (hooks != nil) {
+        val est: config.Established = hooks.establish(ins.inst.row, operand.Values{at: ins.inst.values, len: ins.inst.count}, p.config);
+        if (sel est.sets)      { p.config = opt[config.State].some{est.sets}; }
+        if (sel est.undecided) { p.config = opt[config.State].none{}; }
+    }
+    ret err[A.Error].ok{};
+}
+
+# the register `ins` stores whole, where `stores`, or loads whole, to or from a private frame slot the walk places
+# exactly, through its one memory access, which it only writes or only reads, under `p` where it starts
+fun moving(w: *Walk, p: *Point, ins: *codec.Decoded, fp: *footprint.Footprint, stores: bool) opt[Moving] {
+    if (w.touches.len != 1 || w.stack == effect.NO_ROW) { ret opt[Moving].none{}; }
+    val t: *Touch = ?w.touches.data[0];
+    if (t.writes != stores || t.reads == stores)                       { ret opt[Moving].none{}; }
+    if (!exact(?t.at) || !in_frame(w, ?t.at) || !is_private(w, ?t.at)) { ret opt[Moving].none{}; }
+    var role: operand.Role = operand.WRITE;
+    if (stores) { role = operand.READ; }
+    val d: Parts = parts_of(w, p, ins, fp, role, t.row);
+    if (d.count != 1 || !wide(w, d.rows[0]) || t.at.length != d.bytes) { ret opt[Moving].none{}; }
+    ret opt[Moving].some{Moving{row: d.rows[0], at: t.at}};
+}
+
+# the value `p` carries in the slot load `m` reads, none where it carries none there
+fun slot_value(p: *Point, m: Moving) opt[Slotted] {
+    var i: usize = 0;
+    for (i < p.slotted.len) {
+        if (same(?p.slotted.data[i].at, ?m.at)) { ret opt[Slotted].some{p.slotted.data[i]}; }
+        i = i + 1;
+    }
+    ret opt[Slotted].none{};
+}
+
+# the slots `p` carries a value in, those the instruction at `at` may write left out, every one where it is an inline
+# block's and writes where the walk does not place it exactly in the frame, and the slot `spill` stores into added with
+# the value its register holds where the value is a number or a register's on entry
+fun reslot(w: *Walk, p: *Point, at: usize, spill: opt[Moving]) err[A.Error] {
+    var k: usize = 0;
+    for (k < w.touches.len) {
+        val t: *Touch = ?w.touches.data[k];
+        k = k + 1;
+        if (!t.writes) { cnt; }
+        if (inlined(w, at) && !(exact(?t.at) && in_frame(w, ?t.at))) {
+            vector.truncate[Slotted](?p.slotted, 0);
+            cnt;
+        }
+        var left: usize = 0;
+        var i:    usize = 0;
+        for (i < p.slotted.len) {
+            val h: *Held = ?p.slotted.data[i].at;
+            if (!may_alias(w, h, ?t.at) || privately_apart(w, h, ?t.at)) {
+                p.slotted.data[left] = p.slotted.data[i];
+                left                 = left + 1;
+            }
+            i = i + 1;
+        }
+        vector.truncate[Slotted](?p.slotted, left);
+    }
+    if (sel spill.none) { ret err[A.Error].ok{}; }
+    val f: Frame = value_of(w, p, spill.some.row);
+    if (!f.known || (!f.number && f.version != ENTRY && f.version != ALIGNED)) { ret err[A.Error].ok{}; }
+    val res_pushed: res[usize, A.Error] = vector.push[Slotted](?p.slotted, Slotted{at: spill.some.at, frame: f});
+    if (sel res_pushed.err) { ret err[A.Error].err{res_pushed.err}; }
+    ret err[A.Error].ok{};
+}
+
+# the parts of an instruction of role `role` beside the register row `address` an access is addressed from, whose
+# operand forms the address and holds no data
+fun parts_of(w: *Walk, p: *Point, ins: *codec.Decoded, fp: *footprint.Footprint, role: operand.Role, address: u32) Parts {
+    var out: Parts        = NO_PARTS;
+    val ops: row.Operands = ins.inst.row.operands;
+    var op:  u32          = 0;
+    for (op < ops.len && op < ins.inst.count) {
+        val o: *operand.Operand = ?ops.at[op];
+        val v: operand.Value    = ins.inst.values[op];
+        if (sel o.shape.register && fp.roles.at[op] == role) {
+            if (!(sel v.register)) { ret NO_PARTS; }
+            if (sel v.register) {
+                val opt_row_index: opt[u32] = row_index(w, v.register);
+                if (sel opt_row_index.none) { ret NO_PARTS; }
+                if (opt_row_index.some != address) {
+                    var bits: u64 = o.width::u64;
+                    if (bits == 0)                                     { bits = fixed_width(w, opt_row_index.some); }
+                    if (bits == 0 || bits % 8 != 0 || out.count == 16) { ret NO_PARTS; }
+                    if (out.count > 0 && bits / 8 != out.bytes)        { ret NO_PARTS; }
+                    out.rows[out.count]   = opt_row_index.some;
+                    out.secret[out.count] = tainted(w, p, v.register);
+                    out.bytes             = bits / 8;
+                    out.count             = out.count + 1;
+                }
+            }
+        }
+        op = op + 1;
+    }
+    ret out;
+}
+
+# the bits register row `at` holds where its class's width does not scale, 0 where it does
+fun fixed_width(w: *Walk, at: u32) u64 {
+    val q: quantity.Scaled = w.file.classes[w.file.registers[at].class].width;
+    if (q.per != 0) { ret 0; }
+    ret q.fixed::u64;
+}
+
+# whether access `t` moves the parts `d` names one after another: at a placed extent they cover exactly, two of them at
+# least
+fun splits(d: *Parts, t: *Touch) bool {
+    if (d.count < 2)                     { ret false; }
+    if (!located(?t.at) || t.at.indexed) { ret false; }
+    ret t.at.length == d.count::u64 * d.bytes;
+}
+
+# the flags of word `k` of the rows an instruction reads only as flags some operand values leave as they were, as an
+# x86 shift by a zero count leaves every flag: such a read reaches the flag's own write alone, which keeps its old
+# secret as it is not killed, and no other value the instruction writes
+pub fun kept_only(fp: *footprint.Footprint, k: usize) u64 {
+    val kept: effect.Set = fp.flags.kept;
+    if (k >= kept.len::usize) { ret 0; }
+    var read: u64 = 0;
+    if (k < fp.flags.read.len::usize) { read = fp.flags.read.words[k]; }
+    ret kept.words[k] & ~read;
+}
+
+# rows `bits` of word `k` but those an instruction adds its flags to, as an fp status register, and writes (`written`,
+# its written rows of word `k`): such a read reaches the row's own write alone, which keeps its old secret as an
+# accrual does not kill it, and no other value it writes. a read of one the instruction does not write, as `frflags`
+# or `mrs fpsr`, hands what it holds on and stays a read
+pub fun unaccrued(w: *Walk, bits: u64, k: usize, written: u64) u64 {
+    var left: u64 = bits;
+    var b:    u32 = 0;
+    for (b < 64 && left != 0) {
+        val row: u32 = k::u32 * 64 + b;
+        if ((bits & (1::u64 << b::u64)) != 0 && row < w.file.register_count) {
+            if ((w.file.registers[row].flags & register.ACCRUED) != 0 && (written & (1::u64 << b::u64)) != 0) { left = left & ~(1::u64 << b::u64); }
+        }
+        b = b + 1;
+    }
+    ret left;
+}
+
+# the stack pointer's row and the rows lying within it, as they are under `p` where a call starts, into `w.saved`
+fun save_stack(w: *Walk, p: *Point) err[A.Error] {
+    vector.truncate[Saved](?w.saved, 0);
+    if (w.stack == effect.NO_ROW) { ret err[A.Error].ok{}; }
+    val res_span: res[register.Span, A.Error] = register.overlapping(?w.overlaps, w.stack);
+    if (sel res_span.err) { ret err[A.Error].err{res_span.err}; }
+    val sp: *register.Register = ?w.file.registers[w.stack];
+    var k:  u32                = 0;
+    for (k <= res_span.ok.count) {
+        var o: u32 = w.stack;
+        if (k < res_span.ok.count) { o = w.overlaps.rows.data[res_span.ok.first + k]; }
+        if (o == w.stack || register.overwrites(w.file, sp, ?w.file.registers[o], opt[register.Extend].some{register.KEEP})) {
+            val res_pushed: res[usize, A.Error] = vector.push[Saved](?w.saved, Saved{row: o, taint: bit_of(p.taint.data, o), version: p.versions.data[o], frame: p.frames.data[o]});
+            if (sel res_pushed.err) { ret err[A.Error].err{res_pushed.err}; }
+        }
+        k = k + 1;
+    }
+    ret err[A.Error].ok{};
+}

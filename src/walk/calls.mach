@@ -1,0 +1,771 @@
+use masc.codec;
+use masc.core.effect;
+use masc.core.footprint;
+use masc.core.operand;
+use masc.core.register;
+use masc.core.row;
+use masc.walk.api.Call;
+use masc.walk.api.Declassify;
+use masc.walk.api.Entry;
+use masc.walk.api.Extent;
+use masc.walk.api.Extents;
+use masc.walk.api.Place;
+use masc.walk.api.Registers;
+use masc.walk.api.Result;
+use masc.walk.api.UNTOUCHED;
+use masc.walk.api.Unread;
+use masc.walk.api.Verdict;
+use masc.walk.api.Written;
+use masc.walk.memory.covered;
+use masc.walk.memory.everywhere_typed;
+use masc.walk.memory.exact;
+use masc.walk.memory.gather;
+use masc.walk.memory.hold;
+use masc.walk.memory.in_frame;
+use masc.walk.memory.inside;
+use masc.walk.memory.is_private;
+use masc.walk.memory.is_typed;
+use masc.walk.memory.located;
+use masc.walk.memory.memory_secret;
+use masc.walk.memory.narrow;
+use masc.walk.memory.secret_at;
+use masc.walk.memory.typed_parts;
+use masc.walk.memory.typed_read;
+use masc.walk.memory.unpublish;
+use masc.walk.memory.unpublish_untyped;
+use masc.walk.model.ENTRY;
+use masc.walk.model.Frame;
+use masc.walk.model.Held;
+use masc.walk.model.Joined;
+use masc.walk.model.Leak;
+use masc.walk.model.MAX_SPREAD;
+use masc.walk.model.NO_BANK;
+use masc.walk.model.NO_POINT;
+use masc.walk.model.Point;
+use masc.walk.model.Saved;
+use masc.walk.model.Shape;
+use masc.walk.model.UNFORMED;
+use masc.walk.model.UNKNOWN;
+use masc.walk.model.WHOLE;
+use masc.walk.model.Walk;
+use masc.walk.points.bit_of;
+use masc.walk.points.failed;
+use masc.walk.points.is_local;
+use masc.walk.points.key;
+use masc.walk.points.set_bit;
+use masc.walk.points.set_entry;
+use masc.walk.points.shared_entry;
+use masc.walk.publication.held_by_frame;
+use masc.walk.publication.held_by_touch;
+use masc.walk.publication.lift;
+use masc.walk.publication.names_entry;
+use masc.walk.publication.publish;
+use masc.walk.publication.publish_row;
+use masc.walk.publication.touched;
+use masc.walk.registers.bank_of;
+use masc.walk.registers.entry_based;
+use masc.walk.registers.low_bits;
+use masc.walk.registers.rebase;
+use masc.walk.registers.row_index;
+use masc.walk.registers.row_or_none;
+use masc.walk.registers.secret_bytes;
+use masc.walk.registers.set_row;
+use masc.walk.registers.stored;
+use masc.walk.registers.taint_row;
+use masc.walk.registers.tainted;
+use masc.walk.storage.stacked;
+use masc.walk.streaming.names_depth;
+use A: std.allocator;
+use std.collections.vector;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+
+# the rows result piece `r` leaves in `p` after a call: its register and each row lying within it public for a public
+# piece, and every row sharing storage with it secret for a secret one, where the call trusts its callee (`stated`),
+# else as `joined` and secret where the declaration states it, which a callee that follows the type system leaves so.
+# a row holding the piece's register and more, as x86's ymm0 holds xmm0, keeps what the call left
+# in it, the clobbered bits past the piece
+fun result_rows(w: *Walk, p: *Point, r: *Result, stated: bool, joined: bool) err[A.Error] {
+    val opt_row: opt[u32] = row_index(w, r.register);
+    if (sel opt_row.none) { ret err[A.Error].ok{}; }
+    if (bank_of(w, opt_row.some) != NO_BANK) {
+        # a piece's bytes are as its declaration states them, every one secret where an untrusted callee is joined
+        var mask: u64 = r.secret;
+        if (joined && !stated) { mask = 0xFFFF_FFFF_FFFF_FFFF; }
+        set_row(w, p, opt_row.some, mask, false);
+        ret err[A.Error].ok{};
+    }
+    var secret: bool = joined || r.secret != 0;
+    if (stated) { secret = r.secret != 0; }
+    if (secret) { ret taint_row(w, p, opt_row.some); }
+    val res_span: res[register.Span, A.Error] = register.overlapping(?w.overlaps, opt_row.some);
+    if (sel res_span.err) { ret err[A.Error].err{res_span.err}; }
+    set_bit(p.taint.data, opt_row.some, false);
+    val by: *register.Register = ?w.file.registers[opt_row.some];
+    var k:  u32                = 0;
+    for (k < res_span.ok.count) {
+        val o: u32 = w.overlaps.rows.data[res_span.ok.first + k];
+        if (register.overwrites(w.file, by, ?w.file.registers[o], opt[register.Extend].some{register.KEEP})) { set_bit(p.taint.data, o, false); }
+        k = k + 1;
+    }
+    ret err[A.Error].ok{};
+}
+
+# the bytes of the register of a piece of the function's own results its declaration states public that hold a secret
+# in `p`, where it returns or makes a tail call, `WHOLE` for a row lying within one or bytes of its result returned by
+# reference its declaration states public that may hold one, off the address register's value on entry, none where
+# none does. a row holding the register and more is no part of
+# the piece, which a caller takes as clobbered past it (`result_rows`)
+pub fun result_secret(w: *Walk, p: *Point, popped: usize) res[opt[Leak], A.Error] {
+    val opt_stack: opt[operand.Positions] = w.results.stack;
+    if (sel opt_stack.some) {
+        var d: usize = 0;
+        for (d < popped && d < p.stack.len) {
+            if (p.stack.data[p.stack.len - 1 - d] && !names_depth(opt_stack.some, d)) { ret res[opt[Leak], A.Error].ok{opt[Leak].some{WHOLE}}; }
+            d = d + 1;
+        }
+    }
+    var n: u32 = 0;
+    for (n < w.results.len) {
+        val r: *Result = ?w.results.at[n];
+        n = n + 1;
+        val opt_row: opt[u32] = row_index(w, r.register);
+        if (sel opt_row.none) { cnt; }
+        if (bank_of(w, opt_row.some) != NO_BANK) {
+            # each byte the declaration states public holds no secret
+            val width:  u64 = w.lanes.data[opt_row.some].width::u64;
+            val leaked: u64 = secret_bytes(w, p, opt_row.some) & ~r.secret & low_bits(width);
+            if (leaked != 0) { ret res[opt[Leak], A.Error].ok{opt[Leak].some{Leak{bytes: leaked, width: width::u8}}}; }
+            cnt;
+        }
+        if (r.secret != 0)                      { cnt; }
+        if (bit_of(p.taint.data, opt_row.some)) { ret res[opt[Leak], A.Error].ok{opt[Leak].some{WHOLE}}; }
+        val res_span: res[register.Span, A.Error] = register.overlapping(?w.overlaps, opt_row.some);
+        if (sel res_span.err) { ret res[opt[Leak], A.Error].err{res_span.err}; }
+        val by: *register.Register = ?w.file.registers[opt_row.some];
+        var k:  u32                = 0;
+        for (k < res_span.ok.count) {
+            val o: u32 = w.overlaps.rows.data[res_span.ok.first + k];
+            if (register.overwrites(w.file, by, ?w.file.registers[o], opt[register.Extend].some{register.KEEP}) && bit_of(p.taint.data, o)) { ret res[opt[Leak], A.Error].ok{opt[Leak].some{WHOLE}}; }
+            k = k + 1;
+        }
+    }
+    var i: u32 = 0;
+    for (i < w.results.memory.len) {
+        val e:       *Extent  = ?w.results.memory.at[i];
+        val opt_row: opt[u32] = row_index(w, e.base);
+        i = i + 1;
+        if (sel opt_row.none) { ret res[opt[Leak], A.Error].ok{opt[Leak].some{WHOLE}}; }
+        var h: Held = Held{base: opt_row.some, version: ENTRY, symbol: operand.NO_SYMBOL, slot: false, offset: e.offset, length: e.length, indexed: false, apart: false};
+        if (secret_at(w, p, ?h)) { ret res[opt[Leak], A.Error].ok{opt[Leak].some{WHOLE}}; }
+    }
+    ret res[opt[Leak], A.Error].ok{opt[Leak].none{}};
+}
+
+# the rows of the registers `regs` names marked in `into`, cleared first: each row, and with `within` the rows lying
+# within it, else every row sharing storage with it
+fun mark_rows(w: *Walk, regs: *Registers, within: bool, into: *u64) err[A.Error] {
+    var i: usize = 0;
+    for (i < w.words) {
+        into[i] = 0;
+        i       = i + 1;
+    }
+    var n: u32 = 0;
+    for (n < regs.len) {
+        val row: u32 = row_or_none(w, regs.at[n]);
+        set_bit(into, row, true);
+        val res_span: res[register.Span, A.Error] = register.overlapping(?w.overlaps, row);
+        if (sel res_span.err) { ret err[A.Error].err{res_span.err}; }
+        val by: *register.Register = ?w.file.registers[row];
+        var k:  u32                = 0;
+        for (k < res_span.ok.count) {
+            val o: u32 = w.overlaps.rows.data[res_span.ok.first + k];
+            if (!within || register.overwrites(w.file, by, ?w.file.registers[o], opt[register.Extend].some{register.KEEP})) { set_bit(into, o, true); }
+            k = k + 1;
+        }
+        n = n + 1;
+    }
+    ret err[A.Error].ok{};
+}
+
+# the extents `e` names placed under `p`, where a call starts, into `into`
+fun place_extents(w: *Walk, p: *Point, e: *Extents, into: *vector.Vector[Held]) err[A.Error] {
+    vector.truncate[Held](into, 0);
+    var i: u32 = 0;
+    for (i < e.len) {
+        val res_pushed: res[usize, A.Error] = vector.push[Held](into, extent_held(w, p, ?e.at[i]));
+        if (sel res_pushed.err) { ret err[A.Error].err{res_pushed.err}; }
+        i = i + 1;
+    }
+    ret err[A.Error].ok{};
+}
+
+# extent `x` placed under `p`, where a call starts: off its base register's value, its local's, its symbol's address, or
+# an absolute address the walk does not place
+fun extent_held(w: *Walk, p: *Point, x: *Extent) Held {
+    if (sel x.entry.some) { ret Held{base: x.entry.some.index, space: x.entry.some.space, version: ENTRY, symbol: operand.NO_SYMBOL, slot: false, offset: x.offset, length: x.length, indexed: false, apart: x.no_global}; }
+    var h: Held = Held{base: effect.NO_ROW, version: ENTRY, symbol: x.symbol, slot: false, offset: x.offset, length: x.length, indexed: false, apart: false};
+    if (x.base != register.NONE) { h = rebase(w, p, row_or_none(w, x.base), x.offset, x.length); }
+    h.apart = x.no_global;
+    ret h;
+}
+
+# whether every byte of `at` is one of an extent `w.kept` holds
+fun in_kept(w: *Walk, at: *Held) bool {
+    ret covered(at, ?w.kept);
+}
+
+# the bytes of register `reg` model `c` accepts a secret in, bit k its k-th, none for a register it accepts none in
+fun accepts(c: *Call, reg: register.Id) u64 {
+    var out: u64 = 0;
+    var i:   u32 = 0;
+    for (i < c.accepted.len) {
+        if (c.accepted.at[i].register == reg) { out = out | c.accepted.at[i].secret; }
+        i = i + 1;
+    }
+    ret out;
+}
+
+# whether `x` and `y` name one entry or both none
+fun same_entry(x: opt[Entry], y: opt[Entry]) bool {
+    if (sel x.some) {
+        if (sel y.some) { ret x.some.space == y.some.space && x.some.index == y.some.index; }
+        ret false;
+    }
+    ret sel y.none;
+}
+
+# whether model `c` names a popped value past the `popped` its call pops
+pub fun named_past(c: *Call, popped: usize) bool {
+    var within: operand.Positions = operand.ALL_POSITIONS;
+    if (popped < 32) { within = (1::u32 << popped::u32) - 1; }
+    ret (c.accepted_popped & ~within) != 0;
+}
+
+# whether extent `x` lies within extent `y`, off the same base or symbol and entry
+pub fun within_extent(x: *Extent, y: *Extent) bool {
+    if (x.base != y.base || x.symbol != y.symbol || x.no_global != y.no_global || !same_entry(x.entry, y.entry)) { ret false; }
+    ret x.offset >= y.offset && x.offset + x.length::i64 <= y.offset + y.length::i64;
+}
+
+# whether every byte of `h` that may hold a secret under `r`, where the call starts, lies in an extent model `c` accepts
+# a secret in, byte by byte where the walk places `h` exactly, else every byte of it
+fun accepts_secret(w: *Walk, r: *Point, c: *Call, h: *Held) res[bool, A.Error] {
+    val res_whole: res[bool, A.Error] = accepted_whole(w, r, c, h);
+    if (sel res_whole.err)                  { ret res_whole; }
+    if (res_whole.ok)                       { ret res_whole; }
+    if (!exact(h) || h.length > MAX_SPREAD) { ret res_whole; }
+    var k: u64 = 0;
+    for (k < h.length) {
+        var part: Held = @h;
+        part.offset = h.offset + k::i64;
+        part.length = 1;
+        if (secret_at(w, r, ?part) && !covered(?part, ?w.accepted)) { ret res[bool, A.Error].ok{false}; }
+        k = k + 1;
+    }
+    ret res[bool, A.Error].ok{true};
+}
+
+# whether an extent model `c` accepts a secret in holds every byte of `h` under `r`, where the call starts
+fun accepted_whole(w: *Walk, r: *Point, c: *Call, h: *Held) res[bool, A.Error] {
+    vector.truncate[Held](?w.accepted, 0);
+    var i: u32 = 0;
+    for (i < c.accepted_reads.len) {
+        val res_pushed: res[usize, A.Error] = vector.push[Held](?w.accepted, extent_held(w, r, ?c.accepted_reads.at[i]));
+        if (sel res_pushed.err) { ret failed[bool](res_pushed.err); }
+        i = i + 1;
+    }
+    ret res[bool, A.Error].ok{covered(h, ?w.accepted)};
+}
+
+# the join of the call modeled by `c` under `r`, where it starts, popping `popped` values, and whether a secret reaches
+# it through what it does not accept, its kept and written extents placed into `w.kept` and `w.wrote`. a callee whose
+# reads are stated takes a secret in memory it does not keep and in an entry as secret, so those join it and are
+# accepted
+pub fun join(w: *Walk, r: *Point, c: *Call, popped: usize) res[Joined, A.Error] {
+    val err_placed_kept: err[A.Error] = place_extents(w, r, ?c.kept, ?w.kept);
+    if (sel err_placed_kept.err) { ret failed[Joined](err_placed_kept.err); }
+    val err_placed_wrote: err[A.Error] = place_extents(w, r, ?c.writes, ?w.wrote);
+    if (sel err_placed_wrote.err) { ret failed[Joined](err_placed_wrote.err); }
+    val err_placed_owned: err[A.Error] = place_extents(w, r, ?c.owned, ?w.owned);
+    if (sel err_placed_owned.err) { ret failed[Joined](err_placed_owned.err); }
+    var j: Joined = Joined{secret: false, unaccepted: false, leak: WHOLE, pointed: false, argued: false};
+    var i: u32    = 0;
+    for (i < c.arguments.len) {
+        if (tainted(w, r, c.arguments.at[i])) {
+            j.secret = true;
+            j.argued = true;
+            # a register the walk holds per byte reaches the callee secret only in the bytes it accepts one in
+            val opt_row_index: opt[u32] = row_index(w, c.arguments.at[i]);
+            val accepted:      u64      = accepts(c, c.arguments.at[i]);
+            if (sel opt_row_index.some) {
+                if (bank_of(w, opt_row_index.some) != NO_BANK) {
+                    val width:  u64 = w.lanes.data[opt_row_index.some].width::u64;
+                    val leaked: u64 = secret_bytes(w, r, opt_row_index.some) & ~accepted & low_bits(width);
+                    if (leaked != 0 && !j.unaccepted) {
+                        j.unaccepted = true;
+                        j.leak       = Leak{bytes: leaked, width: width::u8};
+                    }
+                }
+                or (accepted == 0) { j.unaccepted = true; }
+            }
+            or (accepted == 0) { j.unaccepted = true; }
+        }
+        i = i + 1;
+    }
+    i = 0;
+    for (i < c.follows_reads.len) {
+        val h: Held = extent_held(w, r, ?c.follows_reads.at[i]);
+        if (secret_at(w, r, ?h)) { j.argued = true; }
+        i = i + 1;
+    }
+    var depth: usize = 0;
+    for (depth < popped) {
+        if (r.stack.data[r.stack.len - 1 - depth]) {
+            j.secret = true;
+            j.argued = true;
+            if (!names_depth(c.accepted_popped, depth)) { j.unaccepted = true; }
+        }
+        depth = depth + 1;
+    }
+    i = 0;
+    for (i < c.reads.len) {
+        val h: Held = extent_held(w, r, ?c.reads.at[i]);
+        if (secret_at(w, r, ?h)) {
+            j.secret = true;
+            val res_accepted: res[bool, A.Error] = accepts_secret(w, r, c, ?h);
+            if (sel res_accepted.err)                      { ret failed[Joined](res_accepted.err); }
+            if (!res_accepted.ok && !typed_read(w, r, ?h)) { j.unaccepted = true; }
+        }
+        i = i + 1;
+    }
+    val shared: bool = shared_entry(w, r);
+    if (r.anywhere || shared) {
+        j.secret = true;
+        if (!c.stated && (r.untyped || shared)) { j.unaccepted = true; }
+    }
+    var k: usize = 0;
+    for (k < r.held.len) {
+        if (!in_kept(w, ?r.held.data[k]) && !is_private(w, ?r.held.data[k]) && !covered(?r.held.data[k], ?w.owned)) {
+            j.secret = true;
+            if (!c.stated && !typed_parts(w, r, ?r.held.data[k])) {
+                val res_whole: res[bool, A.Error] = accepted_whole(w, r, c, ?r.held.data[k]);
+                if (sel res_whole.err) { ret failed[Joined](res_whole.err); }
+                if (!res_whole.ok)     { j.unaccepted = true; }
+            }
+        }
+        k = k + 1;
+    }
+    vector.truncate[Held](?w.returned, 0);
+    i = 0;
+    for (i < c.results.memory.len) {
+        val e:       *Extent  = ?c.results.memory.at[i];
+        val opt_row: opt[u32] = row_index(w, e.base);
+        if (sel opt_row.some) {
+            val h: Held = rebase(w, r, opt_row.some, e.offset, e.length);
+            if (!secret_at(w, r, ?h)) {
+                val res_pushed: res[usize, A.Error] = vector.push[Held](?w.returned, h);
+                if (sel res_pushed.err) { ret failed[Joined](res_pushed.err); }
+            }
+        }
+        i = i + 1;
+    }
+    vector.truncate[Held](?w.yielded, 0);
+    i = 0;
+    for (i < c.follows_writes.len) {
+        val res_pushed: res[usize, A.Error] = vector.push[Held](?w.yielded, extent_held(w, r, ?c.follows_writes.at[i]));
+        if (sel res_pushed.err) { ret failed[Joined](res_pushed.err); }
+        i = i + 1;
+    }
+    # a callee it does not trust reaches a secret in storage of a secret type through that type alone, as the type
+    # system holds it to, so only a secret it is refused for joins it
+    if (!c.stated) { j.secret = j.unaccepted; }
+    i = 0;
+    for (i < c.pointed.len) {
+        val opt_row_index: opt[u32] = row_index(w, c.pointed.at[i]);
+        if (sel opt_row_index.some) {
+            val f: Frame = r.frames.data[opt_row_index.some];
+            if (stacked(w, f) && pointed_secret(w, r, c, f.version, f.offset)) { j.pointed = true; }
+        }
+        i = i + 1;
+    }
+    ret res[Joined, A.Error].ok{j};
+}
+
+# whether the frame local of `c`'s reads holding the byte at `offset` from the stack pointer's value of `version`, on
+# entry or the aligned origin, may hold a secret under `p`, the whole local, as a pointer into it may reach every byte
+# of it, or that byte alone where no read names a local holding it
+fun pointed_secret(w: *Walk, p: *Point, c: *Call, version: u64, offset: i64) bool {
+    var byte: Held = Held{base: w.stack, version: version, symbol: operand.NO_SYMBOL, slot: false, offset: offset, length: 1, indexed: false, apart: false};
+    var i:    u32  = 0;
+    for (i < c.reads.len) {
+        val h: Held = extent_held(w, p, ?c.reads.at[i]);
+        if (in_frame(w, ?h) && inside(?byte, ?h)) { ret secret_at(w, p, ?h); }
+        i = i + 1;
+    }
+    ret secret_at(w, p, ?byte);
+}
+
+# the call modeled by `c`, whose own instruction `apply` has applied to `p`, leaving its callee's effects at `version`:
+# a preserved row and a program counter's, the return point, keep what the instruction left and the stack pointer's
+# rows what `w.saved` holds, a written row is secret but the rows of the result pieces its callee's declaration states
+# (`result_rows`), each public where `followed` says they follow arguments holding no secret (`Call.follows`), as
+# nothing states what a callee leaves in a register it may clobber, and a row it states neither is
+# secret when anything is, as with no model, each of the others of the version and of no known offset. whether or not a
+# secret joined it, every byte it does not keep may hold a secret after it, globals included, and every byte it writes
+# does, but the bytes of a typed frame extent: a callee reaches secret storage through pointers it is handed or reads,
+# so it may copy a secret into storage of a secret type it was given no secret for, and stores none into bytes whose
+# type is public, as its own walk refused that where it is trusted and the type system where it is not. a callee it
+# does not trust given a secret (`joined`) may have written memory it reached while one was there, so after it no
+# typed extent holds more than any other does, and what it writes where the walk does not place it in the frame may
+# be a secret at an address no statement types
+pub fun modeled(w: *Walk, p: *Point, version: u64, c: *Call, joined: bool, followed: bool) err[A.Error] {
+    val err_keeping: err[A.Error] = mark_rows(w, ?c.preserved, true, w.keeping.data);
+    if (sel err_keeping.err) { ret err_keeping; }
+    val err_writing: err[A.Error] = mark_rows(w, ?c.written, false, w.writing.data);
+    if (sel err_writing.err) { ret err_writing; }
+    var secret: bool  = memory_secret(w, p);
+    var word:   usize = 0;
+    for (word < w.words) {
+        if (p.taint.data[word] != 0) { secret = true; }
+        word = word + 1;
+    }
+    var i: u32 = 0;
+    for (i < w.file.register_count) {
+        val pc: bool = (w.file.registers[i].flags & register.PC) != 0;
+        if (stored(w, i) && !pc && !bit_of(w.keeping.data, i)) {
+            if (bit_of(w.writing.data, i) || secret) { set_row(w, p, i, 0xFFFF_FFFF_FFFF_FFFF, true); }
+            p.versions.data[i] = version;
+            p.frames.data[i]   = UNKNOWN;
+            p.formed.data[i]   = UNFORMED;
+        }
+        i = i + 1;
+    }
+    var k: usize = 0;
+    for (k < w.saved.len) {
+        val sv: *Saved = ?w.saved.data[k];
+        if (sv.taint) { set_row(w, p, sv.row, 0xFFFF_FFFF_FFFF_FFFF, true); }
+        or            { set_row(w, p, sv.row, 0, false); }
+        p.versions.data[sv.row] = sv.version;
+        p.frames.data[sv.row]   = sv.frame;
+        k                       = k + 1;
+    }
+    var n: u32 = 0;
+    for (n < c.results.len) {
+        var piece: Result = c.results.at[n];
+        if (followed) { piece.secret = 0; }
+        val err_stated: err[A.Error] = result_rows(w, p, ?piece, c.stated, joined);
+        if (sel err_stated.err) { ret err_stated; }
+        n = n + 1;
+    }
+    # the frame bytes the callee may write are written, by checked code or by code whose writes the model takes as it
+    # states, and no longer what an earlier frame left there
+    k = 0;
+    for (k < w.wrote.len) {
+        val h: *Held = ?w.wrote.data[k];
+        if (in_frame(w, h) && !h.indexed && h.length != 0) {
+            val err_wrote: err[A.Error] = gather(?p.written, @h);
+            if (sel err_wrote.err) { ret err_wrote; }
+        }
+        k = k + 1;
+    }
+    if (c.keeps)               { ret publish_returned(w, p); }
+    if (c.follows && c.stated) { ret yield_result(w, p, followed); }
+    var left: usize = 0;
+    k = 0;
+    for (k < p.public.len) {
+        if (in_kept(w, ?p.public.data[k]) || is_private(w, ?p.public.data[k]) || is_typed(w, p, ?p.public.data[k])) {
+            p.public.data[left] = p.public.data[k];
+            left                = left + 1;
+        }
+        k = k + 1;
+    }
+    vector.truncate[Held](?p.public, left);
+    if (p.anywhere) {
+        val res_narrowed: res[bool, A.Error] = narrow(w, ?p.spared, ?w.kept);
+        if (sel res_narrowed.err) { ret err[A.Error].err{res_narrowed.err}; }
+    }
+    or {
+        everywhere_typed(w, p);
+        k = 0;
+        for (k < w.kept.len) {
+            val res_pushed: res[usize, A.Error] = vector.push[Held](?p.spared, w.kept.data[k]);
+            if (sel res_pushed.err) { ret err[A.Error].err{res_pushed.err}; }
+            k = k + 1;
+        }
+    }
+    k = 0;
+    for (k < w.wrote.len) {
+        val h: Held = w.wrote.data[k];
+        if (is_typed(w, p, ?h)) {
+            k = k + 1;
+            cnt;
+        }
+        unpublish_untyped(w, p, ?h);
+        if (!located(?h)) { everywhere_typed(w, p); }
+        or {
+            val err_held: err[A.Error] = hold_untyped(w, p, h);
+            if (sel err_held.err) { ret err_held; }
+        }
+        k = k + 1;
+    }
+    ret publish_returned(w, p);
+}
+
+# `h` held in `p` but the bytes a typed frame extent of `w` holds, which a store a statement types secret and a
+# callee's write never reach (`is_typed`)
+fun hold_untyped(w: *Walk, p: *Point, h: Held) err[A.Error] {
+    if (w.typed.len == 0 || p.untyped || h.indexed || h.length == 0) { ret hold(w, p, h); }
+    var from: i64 = h.offset;
+    val end:  i64 = h.offset + h.length::i64;
+    for (from < end) {
+        var piece: Held = h;
+        piece.offset = from;
+        piece.length = 1;
+        var to:    i64   = end;
+        var typed: bool  = false;
+        var i:     usize = 0;
+        for (i < w.typed.len) {
+            val t: *Held = ?w.typed.data[i];
+            if (inside(?piece, t)) {
+                typed = true;
+                to    = t.offset + t.length::i64;
+                brk;
+            }
+            if (t.offset > from && t.offset < to) {
+                var probe: Held = piece;
+                probe.offset = t.offset;
+                if (inside(?probe, t)) { to = t.offset; }
+            }
+            i = i + 1;
+        }
+        if (to > end) { to = end; }
+        if (!typed) {
+            piece.length = (to - from)::u64;
+            val err_held: err[A.Error] = hold(w, p, piece);
+            if (sel err_held.err) { ret err_held; }
+        }
+        from = to;
+    }
+    ret err[A.Error].ok{};
+}
+
+# the bytes of a result returned by reference the trusted declaration states public, which the callee writes whether
+# or not a secret joined the call
+fun publish_returned(w: *Walk, p: *Point) err[A.Error] {
+    ret publish_all(w, p, ?w.returned);
+}
+
+# the memory a callee whose results follow its arguments (`Call.follows`) writes: the result it leaves in `w.yielded`,
+# public where `followed` says no argument held a secret and secret where one did. it writes nothing else, as its text
+# touches no memory but the arguments it is passed there
+fun yield_result(w: *Walk, p: *Point, followed: bool) err[A.Error] {
+    if (followed) { ret publish_all(w, p, ?w.yielded); }
+    var k: usize = 0;
+    for (k < w.yielded.len) {
+        unpublish(w, p, ?w.yielded.data[k]);
+        val err_held: err[A.Error] = hold(w, p, w.yielded.data[k]);
+        if (sel err_held.err) { ret err_held; }
+        if (in_frame(w, ?w.yielded.data[k])) {
+            val err_wrote: err[A.Error] = gather(?p.written, w.yielded.data[k]);
+            if (sel err_wrote.err) { ret err_wrote; }
+        }
+        k = k + 1;
+    }
+    ret err[A.Error].ok{};
+}
+
+# each extent of `list` public in `p`, a frame one written
+fun publish_all(w: *Walk, p: *Point, list: *vector.Vector[Held]) err[A.Error] {
+    var k: usize = 0;
+    for (k < list.len) {
+        val err_made: err[A.Error] = publish(p, list.data[k]);
+        if (sel err_made.err) { ret err_made; }
+        if (in_frame(w, ?list.data[k])) {
+            val err_wrote: err[A.Error] = gather(?p.written, list.data[k]);
+            if (sel err_wrote.err) { ret err_wrote; }
+        }
+        k = k + 1;
+    }
+    ret err[A.Error].ok{};
+}
+
+pub fun unread(message: str, at: usize) opt[Verdict] {
+    ret opt[Verdict].some{Verdict.unread{Unread{message: message, offset: at::u64}}};
+}
+
+# the place of the declassify point `d` after `ins` made to hold no secret in `p`, the state the instruction leaves: a
+# register row it writes, an entry it writes through an operand holding its id, a value of the `left` it leaves on top
+# of the stack, and an extent one of its touches writes whole, known public until a secret may be stored there. a frame
+# slot is placed off its base register under `pre`, the state where the instruction starts
+# ---
+# ret: whether the instruction writes the place, false refusing the point
+pub fun clear(w: *Walk, p: *Point, pre: *Point, ins: *codec.Decoded, fp: *footprint.Footprint, d: *Declassify, left: usize) res[bool, A.Error] {
+    val q: Place = d.place;
+    if (sel q.memory) {
+        val opt_held_by_touch: opt[Held] = held_by_touch(w, ?q.memory, true);
+        if (sel opt_held_by_touch.none) { ret touched(false); }
+        val err_made: err[A.Error] = publish(p, opt_held_by_touch.some);
+        if (sel err_made.err) { ret failed[bool](err_made.err); }
+        ret touched(true);
+    }
+    if (sel q.frame) {
+        val opt_held_by_frame: opt[Held] = held_by_frame(w, pre, ?q.frame, true);
+        if (sel opt_held_by_frame.none) { ret touched(false); }
+        val err_made: err[A.Error] = publish(p, opt_held_by_frame.some);
+        if (sel err_made.err) { ret failed[bool](err_made.err); }
+        ret touched(true);
+    }
+    if (sel q.register) {
+        val opt_row: opt[u32] = row_index(w, q.register);
+        if (sel opt_row.none)                                                                  { ret touched(false); }
+        if (!bit_of(fp.written.data, opt_row.some) && !bit_of(fp.clobbers.data, opt_row.some)) { ret touched(false); }
+        var opt_extend: opt[register.Extend] = opt[register.Extend].some{register.KEEP};
+        var i:          usize                = 0;
+        for (i < fp.writes.len) {
+            if (fp.writes.data[i].at == q.register) {
+                val wr: operand.Write = fp.writes.data[i].write;
+                if (wr.result != 0 && wr.above == register.KEEP) { ret touched(false); }
+                opt_extend = wr.extend;
+            }
+            i = i + 1;
+        }
+        val err_made: err[A.Error] = publish_row(w, p, opt_row.some, opt_extend);
+        if (sel err_made.err) { ret failed[bool](err_made.err); }
+        ret touched(true);
+    }
+    if (sel q.entry) {
+        val k: u64 = key(q.entry.space, q.entry.index);
+        if (!names_entry(ins, fp, k, operand.WRITE)) { ret touched(false); }
+        val err_set: err[A.Error] = set_entry(p, k, false);
+        if (sel err_set.err) { ret failed[bool](err_set.err); }
+        ret touched(true);
+    }
+    if (sel q.value) {
+        if (q.value::usize >= left) { ret touched(false); }
+        p.stack.data[p.stack.len - 1 - q.value::usize] = false;
+        ret touched(true);
+    }
+    ret touched(false);
+}
+
+# whether the callee of the call walked may write register row `row`: every row but a program counter's and, with model
+# `c`, what it preserves, as `modeled` leaves them. `c` is nil for no model
+fun callee_writes(w: *Walk, c: *Call, row: u32) res[bool, A.Error] {
+    if ((w.file.registers[row].flags & register.PC) != 0) { ret touched(false); }
+    if (c == nil)                                         { ret touched(true); }
+    val err_keeping: err[A.Error] = mark_rows(w, ?c.preserved, true, w.keeping.data);
+    if (sel err_keeping.err) { ret failed[bool](err_keeping.err); }
+    ret touched(!bit_of(w.keeping.data, row));
+}
+
+# the extent `e` as the call walked may write it, off its base register's value under `pre`, the state where the call
+# starts, or off its symbol: with model `c` one it writes or does not keep, and with none any. none when it may not, or
+# `e` is of no register row or symbol or of no length. `c` is nil for no model, and `join` has placed its extents
+fun held_by_call(w: *Walk, pre: *Point, e: *Extent, c: *Call) opt[Held] {
+    if (e.length == 0)      { ret opt[Held].none{}; }
+    if (!entry_based(w, e)) { ret opt[Held].none{}; }
+    if (e.base != register.NONE) {
+        val opt_row: opt[u32] = row_index(w, e.base);
+        if (sel opt_row.none) { ret opt[Held].none{}; }
+    }
+    var h: Held = extent_held(w, pre, e);
+    if (!located(?h)) { ret opt[Held].none{}; }
+    if (c == nil)     { ret opt[Held].some{h}; }
+    var k: usize = 0;
+    for (k < w.wrote.len) {
+        if (inside(?h, ?w.wrote.data[k])) { ret opt[Held].some{h}; }
+        k = k + 1;
+    }
+    if (in_kept(w, ?h)) { ret opt[Held].none{}; }
+    ret opt[Held].some{h};
+}
+
+# the extent `h` made to hold a secret in `p`
+# ---
+# ret: whether there is one, false refusing the seed
+fun stain(w: *Walk, p: *Point, h: opt[Held]) res[bool, A.Error] {
+    if (sel h.none) { ret touched(false); }
+    var at: Held = h.some;
+    unpublish(w, p, ?at);
+    val err_held: err[A.Error] = hold(w, p, at);
+    if (sel err_held.err) { ret failed[bool](err_held.err); }
+    ret touched(true);
+}
+
+# the place of the written seed `e` at `ins` made to hold a secret in `p`, the state the instruction leaves: a register
+# row it writes, an entry it writes through an operand holding its id, a value of the `left` it leaves on top of the
+# stack, and an extent one of its touches writes whole, each place `clear` takes after it. a call writes more than its
+# footprint states, what `callee_writes` and `held_by_call` say, or any entry of a typed stream. `callee` is its model,
+# nil for none, and a frame slot is placed off its base register under `pre`, the state where the instruction starts
+# ---
+# ret: whether the instruction writes the place, false refusing the seed
+pub fun plant(w: *Walk, p: *Point, pre: *Point, ins: *codec.Decoded, fp: *footprint.Footprint, e: *Written, callee: *Call, left: usize) res[bool, A.Error] {
+    val q:     Place = e.place;
+    val calls: bool  = fp.control.transfer == effect.CALL || callee != nil;
+    if (sel q.memory) {
+        if (q.memory.base != register.NONE && q.memory.symbol != operand.NO_SYMBOL) { ret touched(false); }
+        var opt_held_by_touch: opt[Held] = held_by_touch(w, ?q.memory, true);
+        if (sel opt_held_by_touch.none && calls) { opt_held_by_touch = held_by_call(w, pre, ?q.memory, callee); }
+        ret stain(w, p, opt_held_by_touch);
+    }
+    if (sel q.frame) {
+        if (q.frame.symbol != operand.NO_SYMBOL) { ret touched(false); }
+        var opt_held_by_frame: opt[Held] = held_by_frame(w, pre, ?q.frame, true);
+        if (sel opt_held_by_frame.none && calls) { opt_held_by_frame = held_by_call(w, pre, ?q.frame, callee); }
+        ret stain(w, p, opt_held_by_frame);
+    }
+    if (sel q.register) {
+        val opt_row: opt[u32] = row_index(w, q.register);
+        if (sel opt_row.none)                                            { ret touched(false); }
+        if ((w.file.registers[opt_row.some].flags & register.ZERO) != 0) { ret touched(false); }
+        var writes: bool = bit_of(fp.written.data, opt_row.some) || bit_of(fp.clobbers.data, opt_row.some);
+        if (!writes && calls) {
+            val res_callee_writes: res[bool, A.Error] = callee_writes(w, callee, opt_row.some);
+            if (sel res_callee_writes.err) { ret res_callee_writes; }
+            writes = res_callee_writes.ok;
+        }
+        if (!writes) { ret touched(false); }
+        val err_marked: err[A.Error] = taint_row(w, p, opt_row.some);
+        if (sel err_marked.err) { ret failed[bool](err_marked.err); }
+        ret touched(true);
+    }
+    if (sel q.entry) {
+        val k:      u64  = key(q.entry.space, q.entry.index);
+        var writes: bool = names_entry(ins, fp, k, operand.WRITE);
+        if (!writes && calls) { writes = callee == nil || !is_local(w, k); }
+        if (!writes)          { ret touched(false); }
+        val err_set: err[A.Error] = set_entry(p, k, true);
+        if (sel err_set.err) { ret failed[bool](err_set.err); }
+        ret touched(true);
+    }
+    if (sel q.value) {
+        if (q.value::usize >= left) { ret touched(false); }
+        p.stack.data[p.stack.len - 1 - q.value::usize] = true;
+        ret touched(true);
+    }
+    ret touched(false);
+}
+
+# the declassify points before `ins` at `at` applied to `r`, its places of one pass as `lift` takes them
+# ---
+# ret: none when every one names a place the instruction reads, else the refusal of the first that does not
+pub fun lifts(w: *Walk, r: *Point, at: usize, ins: *codec.Decoded, fp: *footprint.Footprint, s: *Shape, memory: bool) res[opt[Verdict], A.Error] {
+    var i: u32 = w.declared.data[at];
+    for (i != NO_POINT) {
+        val d: *Declassify = ?w.public.at[i];
+        if (sel d.side.before) {
+            val res_lift: res[bool, A.Error] = lift(w, r, ins, fp, s, d, memory);
+            if (sel res_lift.err) { ret failed[opt[Verdict]](res_lift.err); }
+            if (!res_lift.ok)     { ret res[opt[Verdict], A.Error].ok{unread(UNTOUCHED, at)}; }
+        }
+        i = w.chain.data[i];
+    }
+    ret res[opt[Verdict], A.Error].ok{opt[Verdict].none{}};
+}

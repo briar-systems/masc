@@ -1,0 +1,245 @@
+use masc.codec;
+use masc.core.effect;
+use masc.core.field;
+use masc.core.operand;
+use masc.core.query;
+use masc.core.requirement;
+use masc.core.stream;
+use masc.walk.api.UNBALANCED;
+use masc.walk.api.UNDECIDED;
+use masc.walk.api.UNDECODED;
+use masc.walk.api.UNSTRUCTURED;
+use masc.walk.api.UNTYPED;
+use masc.walk.api.Verdict;
+use masc.walk.calls.unread;
+use masc.walk.model.Block;
+use masc.walk.model.Clause;
+use masc.walk.model.Counted;
+use masc.walk.model.NO_BLOCK;
+use masc.walk.model.NO_OFFSET;
+use masc.walk.model.Shape;
+use masc.walk.model.Walk;
+use masc.walk.points.failed;
+use masc.walk.streaming.pushed_again;
+use A: std.allocator;
+use std.collections.vector;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+
+# the height `height` of the operand stack less `n` values, none when that passes below `base`, its block's, and
+# `base` in code no control reaches past a polymorphic stack, whose pops take values that are never there
+fun lowered(height: u32, n: u32, base: u32, dead: bool) opt[u32] {
+    if (height >= base + n) { ret opt[u32].some{height - n}; }
+    if (dead)               { ret opt[u32].some{base}; }
+    ret opt[u32].none{};
+}
+
+# whether every popped value the effect `e` and the control `c` name by depth is one of the `popped` an instruction pops
+fun names_popped(e: *effect.Effect, c: *effect.Control, popped: u32) bool {
+    if (c.condition::u32 > popped || c.chooses::u32 > popped) { ret false; }
+    var i: u32 = 0;
+    for (i < e.memory.len) {
+        val a: *effect.Access = ?e.memory.at[i];
+        if (a.pop::u32 > popped) { ret false; }
+        val count: effect.Count = a.width.count;
+        if (sel count.popped) {
+            if (count.popped::u32 >= popped) { ret false; }
+        }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# the counts of each type of signature `sig` of `ins` pushed onto `w.counts`, its pops' then its pushes', as the
+# stream resolves each, 0 for the polymorphic stack
+# ---
+# ret: how many values it pops and pushes, none for a type the stream does not resolve
+fun counted(w: *Walk, ins: *codec.Decoded, sig: *effect.Signature) res[opt[Counted], A.Error] {
+    var c: Counted = Counted{pops: 0, pushes: 0};
+    var i: u32     = 0;
+    for (i < sig.pops.len + sig.pushes.len) {
+        var ref:    effect.TypeRef = effect.TypeRef.polymorphic{};
+        var pushed: bool           = i >= sig.pops.len;
+        if (pushed) { ref = sig.pushes.at[i - sig.pops.len]; }
+        or          { ref = sig.pops.at[i]; }
+        var n: u32 = 0;
+        if (!sel ref.polymorphic) {
+            val opt_arity: opt[u32] = w.stream.arity(w.ctx.stream, ?ins.inst, ref, pushed);
+            if (sel opt_arity.none) { ret res[opt[Counted], A.Error].ok{opt[Counted].none{}}; }
+            n = opt_arity.some;
+        }
+        val res_kept: res[usize, A.Error] = vector.push[u32](?w.counts, n);
+        if (sel res_kept.err) { ret failed[opt[Counted]](res_kept.err); }
+        if (pushed)           { c.pushes = c.pushes + n; }
+        or                    { c.pops = c.pops + n; }
+        i = i + 1;
+    }
+    ret res[opt[Counted], A.Error].ok{opt[Counted].some{c}};
+}
+
+# the blocks the depths of control `c` of `ins` name added to `w.targets`, by the blocks `open` holds open, innermost
+# last
+# ---
+# ret: how many, none for a depth past every block open or an operand holding no depth
+fun depths(w: *Walk, ins: *codec.Decoded, c: *effect.Control, open: *vector.Vector[u32]) res[opt[u32], A.Error] {
+    if (c.target != effect.DEPTH)                                          { ret res[opt[u32], A.Error].ok{opt[u32].some{0}}; }
+    if (c.operand == field.NO_OPERAND || c.operand::u32 >= ins.inst.count) { ret res[opt[u32], A.Error].ok{opt[u32].none{}}; }
+    val v:    operand.Value  = ins.inst.values[c.operand];
+    var one:  [1]operand.Value;
+    var list: operand.Values = operand.Values{at: ?one[0], len: 1};
+    one[0] = v;
+    if (sel v.list) { list = v.list; }
+    var i: u32 = 0;
+    for (i < list.len) {
+        val d: operand.Value = list.at[i];
+        if (!sel d.id)               { ret res[opt[u32], A.Error].ok{opt[u32].none{}}; }
+        if (d.id::usize >= open.len) { ret res[opt[u32], A.Error].ok{opt[u32].none{}}; }
+        val res_pushed: res[usize, A.Error] = vector.push[u32](?w.targets, open.data[open.len - 1 - d.id::usize]);
+        if (sel res_pushed.err) { ret failed[opt[u32]](res_pushed.err); }
+        i = i + 1;
+    }
+    ret res[opt[u32], A.Error].ok{opt[u32].some{list.len}};
+}
+
+# the catch clauses of the catching block `b` that `ins` at `at` opens onto `w.clauses`, each by the block the depth of
+# its label names among those `open` holds, which the block is not yet one of
+# ---
+# ret: none when each names what the stream holds and a block open, else why the code cannot be followed
+fun catches(w: *Walk, ins: *codec.Decoded, open: *vector.Vector[u32], b: *Block, at: usize) res[opt[Verdict], A.Error] {
+    var listed: vector.Vector[stream.Catch] = vector.init[stream.Catch](w.a);
+    fin { vector.dnit[stream.Catch](?listed); }
+    val err_catches: err[field.Refusal] = w.stream.catches(w.ctx.stream, ?ins.inst, ?listed);
+    if (sel err_catches.err) {
+        if (sel err_catches.err.cause.memory) { ret failed[opt[Verdict]](err_catches.err.cause.memory); }
+        ret res[opt[Verdict], A.Error].ok{unread(err_catches.err.message, at)};
+    }
+    var i: usize = 0;
+    for (i < listed.len) {
+        val c: *stream.Catch = ?listed.data[i];
+        if (c.depth::usize >= open.len) { ret res[opt[Verdict], A.Error].ok{unread(UNSTRUCTURED, at)}; }
+        val res_pushed: res[usize, A.Error] = vector.push[Clause](?w.clauses, Clause{block: open.data[open.len - 1 - c.depth::usize], values: c.values});
+        if (sel res_pushed.err) { ret failed[opt[Verdict]](res_pushed.err); }
+        b.catches = b.catches + 1;
+        if (c.every) { b.every = true; }
+        i = i + 1;
+    }
+    ret res[opt[Verdict], A.Error].ok{opt[Verdict].none{}};
+}
+
+# how many values of the pops of signature `sig`, whose counts start at `first` in `w.counts`, a block takes as its
+# params: those of each type the instruction opening it pushes again
+fun params_of(w: *Walk, sig: *effect.Signature, first: u32) u32 {
+    var n: u32 = 0;
+    var i: u32 = 0;
+    for (i < sig.pops.len) {
+        if (pushed_again(sig, sig.pops.at[i])) { n = n + w.counts.data[first + i]; }
+        i = i + 1;
+    }
+    ret n;
+}
+
+# the code of a typed stream read once in its own order, each instruction observed on the context's stream after it is
+# read: how many values each type of its signature stands for, the blocks it opens, splits and closes, matched by
+# their structure, the height of the operand stack below each block's params, and the blocks its depths name
+# ---
+# ret: none when every instruction reads and every block opened closes in order, else why the code cannot be followed
+pub fun scan(w: *Walk, store: *vector.Vector[operand.Value], alts: *vector.Vector[requirement.Alternative]) res[opt[Verdict], A.Error] {
+    var open: vector.Vector[u32] = vector.init[u32](w.a);
+    fin { vector.dnit[u32](?open); }
+    val res_root: res[usize, A.Error] = vector.push[Block](?w.blocks, Block{open: NO_OFFSET, body: 0, split: NO_OFFSET, close: NO_OFFSET, base: 0, params: 0, results: 0, loops: false, catcher: NO_BLOCK, outer: NO_BLOCK, clauses: 0, catches: 0, every: false});
+    if (sel res_root.err) { ret failed[opt[Verdict]](res_root.err); }
+    val res_outer: res[usize, A.Error] = vector.push[u32](?open, 0);
+    if (sel res_outer.err) { ret failed[opt[Verdict]](res_outer.err); }
+    var height: u32   = 0;
+    var dead:   bool  = false;
+    var at:     usize = 0;
+    for (at < w.code.len) {
+        if (open.len == 0) { ret res[opt[Verdict], A.Error].ok{unread(UNSTRUCTURED, at)}; }
+        val res_decode_grown: res[codec.Decoded, field.Refusal] = codec.decode_grown(w.code.set.codec, w.ctx, w.code.data, w.code.len, at, store, alts);
+        if (sel res_decode_grown.err) {
+            if (sel res_decode_grown.err.cause.memory) { ret failed[opt[Verdict]](res_decode_grown.err.cause.memory); }
+            ret res[opt[Verdict], A.Error].ok{unread(UNDECODED, at)};
+        }
+        var ins:    codec.Decoded                = res_decode_grown.ok;
+        val e:      *effect.Effect               = ins.inst.row.effect;
+        val values: operand.Values               = operand.Values{at: ins.inst.values, len: ins.inst.count};
+        val ctl:    query.Answer[effect.Control] = query.control(w.file, ins.inst.row.operands.at, e, values);
+        if (sel ctl.undecided) { ret res[opt[Verdict], A.Error].ok{unread(UNDECIDED, at)}; }
+        var c:         effect.Control             = ctl.decided;
+        var shape:     Shape                      = Shape{len: ins.len, counts: w.counts.len::u32, targets: w.targets.len::u32, depths: 0, block: NO_BLOCK, catcher: NO_BLOCK, stuck: false};
+        val res_sized: res[opt[Counted], A.Error] = counted(w, ?ins, ?e.signature);
+        if (sel res_sized.err)     { ret failed[opt[Verdict]](res_sized.err); }
+        if (sel res_sized.ok.none) { ret res[opt[Verdict], A.Error].ok{unread(UNTYPED, at)}; }
+        val n: Counted = res_sized.ok.some;
+        if (!names_popped(e, ?c, n.pops)) { ret res[opt[Verdict], A.Error].ok{unread(UNBALANCED, at)}; }
+        var i: u32 = 0;
+        for (i < e.signature.pushes.len) {
+            if (sel e.signature.pushes.at[i].polymorphic) { shape.stuck = true; }
+            i = i + 1;
+        }
+        val res_named: res[opt[u32], A.Error] = depths(w, ?ins, ?c, ?open);
+        if (sel res_named.err)     { ret failed[opt[Verdict]](res_named.err); }
+        if (sel res_named.ok.none) { ret res[opt[Verdict], A.Error].ok{unread(UNSTRUCTURED, at)}; }
+        shape.depths = res_named.ok.some;
+        val top: u32              = open.data[open.len - 1];
+        val s:   effect.Structure = e.structure;
+        shape.catcher = w.blocks.data[top].catcher;
+        if (effect.opens(s)) {
+            val params:    u32      = params_of(w, ?e.signature, shape.counts);
+            val opt_below: opt[u32] = lowered(height, n.pops, w.blocks.data[top].base, dead);
+            if (sel opt_below.none) { ret res[opt[Verdict], A.Error].ok{unread(UNBALANCED, at)}; }
+            shape.block = w.blocks.len::u32;
+            var block: Block = Block{open: at, body: at + ins.len, split: NO_OFFSET, close: NO_OFFSET, base: opt_below.some, params: params, results: n.pushes, loops: s == effect.LOOPS, catcher: shape.catcher, outer: shape.catcher, clauses: w.clauses.len::u32, catches: 0, every: false};
+            if (s == effect.CATCHES) {
+                block.catcher = shape.block;
+                val res_listed: res[opt[Verdict], A.Error] = catches(w, ?ins, ?open, ?block, at);
+                if (sel res_listed.err)     { ret res_listed; }
+                if (sel res_listed.ok.some) { ret res_listed; }
+            }
+            val res_opened: res[usize, A.Error] = vector.push[Block](?w.blocks, block);
+            if (sel res_opened.err) { ret failed[opt[Verdict]](res_opened.err); }
+            val res_nested: res[usize, A.Error] = vector.push[u32](?open, shape.block);
+            if (sel res_nested.err) { ret failed[opt[Verdict]](res_nested.err); }
+            height = opt_below.some + params;
+            dead   = false;
+        }
+        or (s == effect.SPLITS) {
+            val b: *Block = ?w.blocks.data[top];
+            if (b.open == NO_OFFSET || b.loops || b.split != NO_OFFSET) { ret res[opt[Verdict], A.Error].ok{unread(UNSTRUCTURED, at)}; }
+            b.split     = at;
+            shape.block = top;
+            height      = b.base + b.params;
+            dead        = false;
+        }
+        or (s == effect.CLOSES) {
+            val b: *Block = ?w.blocks.data[top];
+            b.close     = at;
+            shape.block = top;
+            vector.truncate[u32](?open, open.len - 1);
+            height = b.base + b.results;
+            dead   = false;
+        }
+        or {
+            val opt_below: opt[u32] = lowered(height, n.pops, w.blocks.data[top].base, dead);
+            if (sel opt_below.none) { ret res[opt[Verdict], A.Error].ok{unread(UNBALANCED, at)}; }
+            height = opt_below.some + n.pushes;
+            if (shape.stuck) {
+                height = w.blocks.data[top].base;
+                dead   = true;
+            }
+        }
+        w.shaped.data[at] = w.shapes.len::u32;
+        val res_kept: res[usize, A.Error] = vector.push[Shape](?w.shapes, shape);
+        if (sel res_kept.err) { ret failed[opt[Verdict]](res_kept.err); }
+        val err_seen: err[field.Refusal] = w.stream.observe(w.ctx.stream, ?ins.inst);
+        if (sel err_seen.err) { ret res[opt[Verdict], A.Error].ok{unread(err_seen.err.message, at)}; }
+        at = at + ins.len;
+    }
+    if (open.len != 0) { ret res[opt[Verdict], A.Error].ok{unread(UNSTRUCTURED, at)}; }
+    ret res[opt[Verdict], A.Error].ok{opt[Verdict].none{}};
+}

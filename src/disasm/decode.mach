@@ -1,0 +1,401 @@
+use masc_codec: masc.codec;
+use cmp:        masc.core.compress;
+use masc.core.field;
+use core_fixup: masc.core.fixup;
+use core_form:  masc.core.form;
+use masc.core.inst;
+use masc.core.operand;
+use masc.core.relax;
+use masc.core.row;
+use masc.core.stream;
+use core_syntax: masc.core.syntax;
+use masc.disasm.api.DEFINED;
+use masc.disasm.fixups.binds;
+use masc.disasm.fixups.first_bound;
+use masc.disasm.model.Aimed;
+use masc.disasm.model.Disasm;
+use masc.disasm.model.Label;
+use masc.disasm.model.MARKED_TRIED;
+use masc.disasm.model.Site;
+use masc.disasm.model.Step;
+use masc.disasm.object.aim;
+use masc.disasm.object.by_place;
+use masc.disasm.object.reloc_of;
+use masc.disasm.object.symbol_of;
+use masc.disasm.output.put_char;
+use masc.disasm.output.refusal;
+use masc.disasm.output.writer;
+use masc.disasm.verify.matches;
+use masc.disasm.verify.note;
+use masc.disasm.verify.put_stated;
+use masc.disasm.verify.reparse;
+use masc.disasm.verify.take;
+use masc.syntax.print;
+use seq: masc.syntax.sequence;
+use mink.base.fail;
+use mink_object: mink.model.object;
+use mink.model.symbol;
+use std.collections.vector;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+
+# step `i` decoded at `at` of the `len` bytes at `data`, ending by `limit`, a store that failed to grow noted
+pub fun decode_step(d: *Disasm, i: u32, data: *u8, len: usize, at: u64, limit: u64) bool {
+    val st:               *Step                                  = ?d.steps[i];
+    val res_decode_grown: res[masc_codec.Decoded, field.Refusal] = masc_codec.decode_grown(d.s.codec, d.v, data, len, at::usize, ?st.values, ?d.stores.refused);
+    if (sel res_decode_grown.err) {
+        if (sel res_decode_grown.err.cause.memory) { d.full = true; }
+        ret false;
+    }
+    if (at + res_decode_grown.ok.len::u64 > limit) { ret false; }
+    st.at  = at;
+    st.len = res_decode_grown.ok.len;
+    st.ins = inst.Inst{row: res_decode_grown.ok.inst.row, values: st.values.data, count: res_decode_grown.ok.inst.count, form: res_decode_grown.ok.inst.form};
+    ret true;
+}
+
+# the end of the relocations from the cursor that lie before `end`
+pub fun sites_before(d: *Disasm, section: u32, end: u64) usize {
+    var j: usize = d.ri;
+    for (j < d.sites.len && d.sites.data[j].section == section && d.sites.data[j].offset < end) {
+        j = j + 1;
+    }
+    ret j;
+}
+
+# the span the relocations among `first` to `end` at `at` state, none when none of them covers more than its own
+pub fun span_at(d: *Disasm, at: u64, first: usize, end: usize) opt[*core_fixup.Span] {
+    var j: usize = first;
+    for (j < end) {
+        val site: *Site              = ?d.sites.data[j];
+        val r:    *mink_object.Reloc = reloc_of(d, site);
+        j = j + 1;
+        if (site.offset != at || sel r.target.none) { cnt; }
+        var i: usize = first_bound(d, r.kind);
+        for (i < d.bound.len && d.bound.data[i].kind == r.kind) {
+            val opt_span_of: opt[*core_fixup.Span] = core_fixup.span_of(d.s.spans, d.bound.data[i].fixup);
+            if (sel opt_span_of.some) {
+                if (opt_span_of.some.count > 1) { ret opt_span_of; }
+            }
+            i = i + 1;
+        }
+    }
+    ret opt[*core_fixup.Span].none{};
+}
+
+# the steps of a span's statement given the symbol of its relocation where sequence `q` places it
+fun spanned(d: *Disasm, q: *core_syntax.Sequence, sp: *core_fixup.Span, aimed: Aimed, count: u32, out: *inst.Inst, values: *operand.Value) bool {
+    if (q.steps.len != count) { ret false; }
+    var i: u32 = 0;
+    for (i < count) {
+        val st:   *Step             = ?d.steps[i];
+        val step: *core_syntax.Step = ?q.steps.at[i];
+        if (step.row != st.ins.row) { ret false; }
+        val held_: *operand.Value = ?values[i * operand.MAX_OPERANDS::u32];
+        var k:     u32            = 0;
+        for (k < st.ins.count) {
+            held_[k] = st.values.data[k];
+            k        = k + 1;
+        }
+        k = 0;
+        for (k < step.parts.len && k < st.ins.count) {
+            val part: core_syntax.Part = step.parts.at[k];
+            if (sel part.symbol && part.symbol.fixup == sp.fixup) {
+                held_[k] = operand.Value.symbol{operand.Symbol{id: aimed.handle, addend: aimed.addend, fixup: sp.fixup}};
+            }
+            k = k + 1;
+        }
+        out[i] = inst.Inst{row: st.ins.row, values: held_, count: st.ins.count, form: st.ins.form};
+        i      = i + 1;
+    }
+    ret true;
+}
+
+# the statement at `at` printed, answering how many bytes it takes, 0 when none reads back to them
+pub fun statement(d: *Disasm, section: u32, data: *u8, len: usize, at: u64, limit: u64) res[u64, fail.Fail] {
+    if (!decode_step(d, 0, data, len, at, limit)) { ret res[u64, fail.Fail].ok{0}; }
+    d.names = 0;
+    var count:       u32                   = 1;
+    var end:         usize                 = sites_before(d, section, at + d.steps[0].len::u64);
+    val opt_span_at: opt[*core_fixup.Span] = span_at(d, at, d.ri, end);
+    if (sel opt_span_at.some) {
+        if (opt_span_at.some.count > relax.MAX_STEPS) { ret res[u64, fail.Fail].ok{0}; }
+        for (count < opt_span_at.some.count) {
+            val prior: *Step = ?d.steps[count - 1];
+            if (!decode_step(d, count, data, len, prior.at + prior.len::u64, limit)) { ret res[u64, fail.Fail].ok{0}; }
+            count = count + 1;
+        }
+    }
+    val last: *Step = ?d.steps[count - 1];
+    val stop: u64   = last.at + last.len::u64;
+    end = sites_before(d, section, stop);
+    val start: usize = d.out.len;
+    put_char(d, '\t');
+    val text:    usize              = d.out.len;
+    var w:       core_syntax.Writer = writer(d);
+    var printed: bool               = false;
+    if (sel opt_span_at.some) {
+        var opt_aimed: opt[Aimed] = opt[Aimed].none{};
+        var j:         usize      = d.ri;
+        for (j < end && sel opt_aimed.none) {
+            val site: *Site              = ?d.sites.data[j];
+            val r:    *mink_object.Reloc = reloc_of(d, site);
+            if (site.offset == at && binds(d, r.kind, opt_span_at.some.fixup)) {
+                val res_aim: res[opt[Aimed], fail.Fail] = aim(d, r, site);
+                if (sel res_aim.err) { ret res[u64, fail.Fail].err{res_aim.err}; }
+                opt_aimed = res_aim.ok;
+            }
+            j = j + 1;
+        }
+        if (sel opt_aimed.some) {
+            var steps:  [relax.MAX_STEPS]inst.Inst;
+            var values: [relax.MAX_STEPS * operand.MAX_OPERANDS]operand.Value;
+            var i:      u32 = seq.first_of(d.syntax, d.s.codec.rows, d.steps[0].ins.row);
+            for (i < d.syntax.sequences.len && !printed) {
+                val q: *core_syntax.Sequence = ?d.syntax.sequences.at[i];
+                i = i + 1;
+                if (q.steps.at[0].row != d.steps[0].ins.row)                                                                           { brk; }
+                if (!note(d, opt_aimed.some.handle) || !spanned(d, q, opt_span_at.some, opt_aimed.some, count, ?steps[0], ?values[0])) { cnt; }
+                val res_sequence: res[bool, field.Refusal] = print.sequence(?w, ?steps[0], count, operand.NO_SYMBOL);
+                printed = sel res_sequence.ok && res_sequence.ok;
+            }
+        }
+    }
+    var read: bool = false;
+    if (sel opt_span_at.some) {
+        var ex: relax.Expansion;
+        read = printed && !d.full && reparse(d, text, ?ex) && matches(d, section, ?ex, data, len, at, stop, d.ri, end);
+    }
+    or {
+        val res_one: res[bool, fail.Fail] = single(d, section, data, len, at, stop, end, text, ?w);
+        if (sel res_one.err) { ret res[u64, fail.Fail].err{res_one.err}; }
+        read = res_one.ok;
+    }
+    if (!read) {
+        vector.truncate[u8](d.out, start);
+        ret res[u64, fail.Fail].ok{0};
+    }
+    val err_seen: err[fail.Fail] = observe(d, section, count);
+    if (sel err_seen.err) {
+        vector.truncate[u8](d.out, start);
+        ret res[u64, fail.Fail].err{err_seen.err};
+    }
+    put_char(d, '\n');
+    val err_left: err[fail.Fail] = put_stated(d);
+    if (sel err_left.err) {
+        vector.truncate[u8](d.out, start);
+        ret res[u64, fail.Fail].err{err_left.err};
+    }
+    d.ri   = end;
+    d.read = count;
+    ret res[u64, fail.Fail].ok{stop - at};
+}
+
+# what the `count` steps of the statement read back define added to the set's typed stream, in order, refused at the
+# step that breaks what the stream holds. a set with a stream states no sequences, so a refusal after the first step
+# leaves nothing behind
+fun observe(d: *Disasm, section: u32, count: u32) err[fail.Fail] {
+    val h: *stream.Hooks = d.s.codec.stream;
+    if (h == nil) { ret err[fail.Fail].ok{}; }
+    var i: u32 = 0;
+    for (i < count) {
+        val err_seen: err[field.Refusal] = h.observe(d.v.stream, ?d.steps[i].ins);
+        if (sel err_seen.err) { ret refusal(DEFINED, section, d.steps[i].at); }
+        i = i + 1;
+    }
+    ret err[fail.Fail].ok{};
+}
+
+# the rows the instruction decoded at `at` is tried as, into `rows`: its own, then each marked row whose marker the
+# relocations among the cursor's to `end` at `at` are of, which takes its operands in order around its marker, found
+# through the set's marked rows and held to the bytes by encoding, as `add.tprel_add` for an add a TPREL_ADD marks
+fun rows_of(d: *Disasm, at: u64, end: usize, rows: **row.Row) u32 {
+    val decoded: *row.Row = d.steps[0].ins.row;
+    rows[0] = decoded;
+    var n: u32   = 1;
+    var j: usize = d.ri;
+    for (j < end) {
+        val site: *Site              = ?d.sites.data[j];
+        val r:    *mink_object.Reloc = reloc_of(d, site);
+        j = j + 1;
+        if (site.offset != at || sel r.target.none) { cnt; }
+        var m: usize = 0;
+        for (m < d.marked.len && n < MARKED_TRIED + 1) {
+            val mr: *row.Row = d.marked.data[m];
+            m = m + 1;
+            var takes: bool = false;
+            var plain: u32  = 0;
+            var k:     u32  = 0;
+            for (k < mr.operands.len) {
+                val desc: *operand.Operand = ?mr.operands.at[k];
+                if (sel desc.shape.marker) { takes = takes || binds(d, r.kind, desc.shape.marker); }
+                or                         { plain = plain + 1; }
+                k = k + 1;
+            }
+            if (takes && plain == decoded.operands.len) {
+                rows[n] = mr;
+                n       = n + 1;
+            }
+        }
+    }
+    ret n;
+}
+
+# the step at the cursor made an instruction of row `r` from the operand values `held` that `base` decoded, its markers
+# none and its other operands taking the decoded values in order. the step shares its store with `base`, whose list
+# members stay as decoded
+fun as_row(d: *Disasm, base: *Step, held: *operand.Value, r: *row.Row) {
+    d.steps[0] = @base;
+    val values: *operand.Value = d.steps[0].values.data;
+    var k:      u32            = 0;
+    if (r == base.ins.row) {
+        for (k < base.ins.count) {
+            values[k] = held[k];
+            k         = k + 1;
+        }
+        ret;
+    }
+    var p: u32 = 0;
+    for (k < r.operands.len) {
+        if (sel r.operands.at[k].shape.marker) { values[k] = operand.Value.none{}; }
+        or {
+            values[k] = held[p];
+            p         = p + 1;
+        }
+        k = k + 1;
+    }
+    d.steps[0].ins.row   = r;
+    d.steps[0].ins.count = r.operands.len;
+}
+
+# each resolved target of a relative operand of the step at the cursor in `section` that a label no other object may
+# preempt is at, given as that label, answering whether any was
+fun labelled(d: *Disasm, section: u32) bool {
+    val st:  *Step = ?d.steps[0];
+    var any: bool  = false;
+    var k:   u32   = 0;
+    for (k < st.ins.count) {
+        val desc:          *operand.Operand = ?st.ins.row.operands.at[k];
+        val v:             operand.Value    = st.values.data[k];
+        var opt_target_of: opt[u64]         = opt[u64].none{};
+        if (sel desc.shape.relative) {
+            if (sel v.relative) { opt_target_of = target_of(st.at, st.len, desc, v.relative); }
+        }
+        if (sel opt_target_of.some) {
+            val opt_local_label_at: opt[u32] = local_label_at(d, section, opt_target_of.some);
+            if (sel opt_local_label_at.some) {
+                if (note(d, opt_local_label_at.some)) {
+                    st.values.data[k] = operand.Value.symbol{operand.Symbol{id: opt_local_label_at.some, addend: 0, fixup: operand.NO_FIXUP}};
+                    any               = true;
+                }
+            }
+        }
+        k = k + 1;
+    }
+    ret any;
+}
+
+# the first label at `offset` of section `section` that names a place no other object may preempt, an object's local
+# symbol or an anchor, a binary search of the labels in place order
+pub fun local_label_at(d: *Disasm, section: u32, offset: u64) opt[u32] {
+    var want: Label = Label{section: section, offset: offset, handle: 0};
+    var lo:   usize = 0;
+    var hi:   usize = d.labels.len;
+    for (lo < hi) {
+        val mid: usize = lo + (hi - lo) / 2;
+        if (by_place(?d.labels.data[mid], ?want) < 0) { lo = mid + 1; }
+        or                                            { hi = mid; }
+    }
+    for (lo < d.labels.len && d.labels.data[lo].section == section && d.labels.data[lo].offset == offset) {
+        val h: u32 = d.labels.data[lo].handle;
+        if (h > d.count)                                                 { ret opt[u32].some{h}; }
+        if (!symbol.binds(symbol_of(d, h - 1).binding, symbol.EXTERNAL)) { ret opt[u32].some{h}; }
+        lo = lo + 1;
+    }
+    ret opt[u32].none{};
+}
+
+# the place a relative operand `desc` of an instruction of `len` bytes at `at` reaches by `offset`, from its start or
+# its end as the operand measures it, none before the section's start
+pub fun target_of(at: u64, len: usize, desc: *operand.Operand, offset: i64) opt[u64] {
+    var from: i64 = at:~i64;
+    if (operand.anchor_of(desc) == operand.END) { from = from + len::i64; }
+    val to: i64 = from + offset;
+    if (to < 0) { ret opt[u64].none{}; }
+    ret opt[u64].some{to:~u64};
+}
+
+# the instruction at the cursor, decoded at `at` up to `stop`, written alone from `text` by the first spelling that
+# reads back to its bytes and the relocations from the cursor to `end`: as each row it is tried as, its resolved targets
+# as the labels at them before as numbers, and under ALIASES a compressed instruction by the instruction it is
+# shortened from before as itself, which then reads back only by compressing to it again, and last with each marked
+# choice the decoded form leaves open, as its exact form or x86's `{disp32}` on a branch whose rel32 row decode cannot
+# record. answering whether one does, with the output from `text` taken back when none does
+fun single(d: *Disasm, section: u32, data: *u8, len: usize, at: u64, stop: u64, end: usize, text: usize, w: *core_syntax.Writer) res[bool, fail.Fail] {
+    var base: Step = d.steps[0];
+    var held: [operand.MAX_OPERANDS]operand.Value;
+    var h:    u32  = 0;
+    for (h < base.ins.count) {
+        held[h] = base.values.data[h];
+        h       = h + 1;
+    }
+    var rows: [MARKED_TRIED + 1]*row.Row;
+    val n:    u32 = rows_of(d, at, end, ?rows[0]);
+    var r:    u32 = 0;
+    for (r < n) {
+        var labels: u32 = 0;
+        for (labels < 2) {
+            as_row(d, ?base, ?held[0], rows[r]);
+            d.names = 0;
+            val tried: u32 = labels;
+            labels = labels + 1;
+            if (tried == 0 && !labelled(d, section)) { cnt; }
+            val res_given: res[bool, fail.Fail] = take(d, ?d.steps[0], d.ri, end);
+            if (sel res_given.err) { ret res_given; }
+            if (!res_given.ok)     { cnt; }
+            val forms:    *core_form.FormFields = ?d.s.codec.forms;
+            val decoded:  core_form.Form        = d.steps[0].ins.form;
+            var spelling: u32                   = 0;
+            for (spelling < 2 + forms.len) {
+                val way: u32 = spelling;
+                spelling = spelling + 1;
+                vector.truncate[u8](d.out, text);
+                d.steps[0].ins.form = decoded;
+                var printed: bool = false;
+                if (way == 0 && !d.forms) {
+                    var wide: relax.Emitted;
+                    if (cmp.expand(d.s.codec, d.s.compress, ?d.expansions, d.s.relax, d.v, ?d.steps[0].ins, ?wide)) {
+                        var ins:             inst.Inst          = inst.Inst{row: wide.row, values: ?wide.values[0], count: wide.row.operands.len, form: wide.form};
+                        val err_instruction: err[field.Refusal] = print.instruction(w, ?ins);
+                        printed = sel err_instruction.ok;
+                    }
+                }
+                if (way == 1) { printed = alone(d, w); }
+                if (way >= 2) {
+                    val f: *core_form.FormField = ?forms.at[way - 2];
+                    if (f.marker == nil || (decoded.bits & f.mask) != 0) { cnt; }
+                    d.steps[0].ins.form = core_form.with(decoded, f);
+                    printed             = alone(d, w);
+                }
+                var ex: relax.Expansion;
+                if (printed && !d.full && reparse(d, text, ?ex) && matches(d, section, ?ex, data, len, at, stop, d.ri, end)) { ret res[bool, fail.Fail].ok{true}; }
+            }
+        }
+        r = r + 1;
+    }
+    vector.truncate[u8](d.out, text);
+    ret res[bool, fail.Fail].ok{false};
+}
+
+# the instruction decoded at the cursor printed alone, by its row's own form when the disassembler spells forms
+fun alone(d: *Disasm, w: *core_syntax.Writer) bool {
+    var err_form: err[field.Refusal] = err[field.Refusal].ok{};
+    if (d.forms) { err_form = print.form(w, ?d.steps[0].ins); }
+    or           { err_form = print.instruction(w, ?d.steps[0].ins); }
+    ret sel err_form.ok;
+}
