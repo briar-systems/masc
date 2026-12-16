@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.5] - 2026-12-16
+
+masc takes mink `^0.10.6`.
+
+### Fixed
+
+- An x86 memory operand under an opmask no longer reports its inactive lanes as accessed, so a masked load or store is read for only the lanes it touches (#806).
+
+### Changed
+
+- Disassembly and the instruction walk are each split into separate stages behind the existing API, with their designs in `doc/disasm-implementation.md` and `doc/walk-implementation.md` (#806).
+
 ## [0.9.4] - 2026-12-14
 
 ### Fixed
