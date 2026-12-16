@@ -1,0 +1,263 @@
+use masc.codec;
+use masc.core.effect;
+use masc.core.footprint;
+use masc.core.operand;
+use masc.walk.api.Call;
+use masc.walk.memory.everywhere;
+use masc.walk.memory.rewritten;
+use masc.walk.model.Held;
+use masc.walk.model.NO_OFFSET;
+use masc.walk.model.Point;
+use masc.walk.model.Shape;
+use masc.walk.model.Walk;
+use masc.walk.points.any_entry;
+use masc.walk.points.entry_secret;
+use masc.walk.points.key;
+use masc.walk.points.set_entry;
+use A: std.allocator;
+use std.collections.vector;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+
+# whether `a` and `b` are one type of a signature: one fixed type, one variable or one operand's types, or those less
+# the last
+fun same_ref(a: effect.TypeRef, b: effect.TypeRef) bool {
+    if (sel a.fixed)    { ret sel b.fixed && b.fixed == a.fixed; }
+    if (sel a.variable) { ret sel b.variable && b.variable == a.variable; }
+    if (sel a.operand)  { ret sel b.operand && b.operand == a.operand; }
+    if (sel a.less)     { ret sel b.less && b.less == a.less; }
+    if (sel a.results)  { ret sel b.results; }
+    ret false;
+}
+
+# whether the `pushed` values of type `ref` a jump pushes are the first of the `popped` values of type `pop` it pops,
+# so they stay as they were
+fun kept_of(ref: effect.TypeRef, pushed: usize, pop: effect.TypeRef, popped: usize) bool {
+    if (sel ref.less) {
+        if (sel pop.operand) { ret ref.less == pop.operand && pushed + 1 == popped; }
+    }
+    ret same_ref(pop, ref) && popped == pushed;
+}
+
+# whether type `ref` of a signature is one it pushes again, of `sig`'s pushes
+pub fun pushed_again(sig: *effect.Signature, ref: effect.TypeRef) bool {
+    var i: u32 = 0;
+    for (i < sig.pushes.len) {
+        if (same_ref(sig.pushes.at[i], ref)) { ret true; }
+        i = i + 1;
+    }
+    ret false;
+}
+
+# how many values the shape `s` of an instruction of signature `sig` pops
+pub fun pop_count(w: *Walk, s: *Shape, sig: *effect.Signature) usize {
+    var n: usize = 0;
+    var i: u32   = 0;
+    for (i < sig.pops.len) {
+        n = n + w.counts.data[s.counts + i]::usize;
+        i = i + 1;
+    }
+    ret n;
+}
+
+# the key of the entry operand `op` of `ins` names, none for an operand holding no id
+pub fun entry_key(ins: *codec.Decoded, op: u8) opt[u64] {
+    if (op::u32 >= ins.inst.count || op::u32 >= ins.inst.row.operands.len) { ret opt[u64].none{}; }
+    val shape: *operand.Shape = ?ins.inst.row.operands.at[op].shape;
+    val v:     operand.Value  = ins.inst.values[op];
+    if (sel shape.id) {
+        if (sel v.id) { ret opt[u64].some{key(shape.id.space, v.id)}; }
+    }
+    ret opt[u64].none{};
+}
+
+# whether an entry `ins` reads through its operands may hold a secret under `p`. an operand holding no id may name
+# any entry
+pub fun entries_read(p: *Point, ins: *codec.Decoded, fp: *footprint.Footprint) bool {
+    var i: u32 = 0;
+    for (i < fp.entries.len) {
+        val n: *effect.Entry = ?fp.entries.at[i];
+        if ((n.role & operand.READ) != 0) {
+            val opt_entry_key: opt[u64] = entry_key(ins, n.operand);
+            if (sel opt_entry_key.some) {
+                if (entry_secret(p, opt_entry_key.some)) { ret true; }
+            }
+            or (any_entry(p)) { ret true; }
+        }
+        i = i + 1;
+    }
+    ret false;
+}
+
+# the values of the pop of `sig` of type `ref` copied into `w.carried`, the deepest first, from the pops of shape `s`
+# on top of `p`'s stack, none when the instruction pops no value of that type
+pub fun carry(w: *Walk, p: *Point, s: *Shape, sig: *effect.Signature, ref: effect.TypeRef) err[A.Error] {
+    vector.truncate[bool](?w.carried, 0);
+    var at: usize = p.stack.len - pop_count(w, s, sig);
+    var i:  u32   = 0;
+    for (i < sig.pops.len) {
+        val n: usize = w.counts.data[s.counts + i]::usize;
+        if (same_ref(sig.pops.at[i], ref)) {
+            var k: usize = 0;
+            for (k < n) {
+                val res_pushed: res[usize, A.Error] = vector.push[bool](?w.carried, p.stack.data[at + k]);
+                if (sel res_pushed.err) { ret err[A.Error].err{res_pushed.err}; }
+                k = k + 1;
+            }
+            ret err[A.Error].ok{};
+        }
+        at = at + n;
+        i  = i + 1;
+    }
+    ret err[A.Error].ok{};
+}
+
+# what an instruction of a typed stream leaves secret, applied to `p`: the entries it writes take `value`, and its pops
+# are replaced on the stack, by the params an opening instruction passes into its block as they are, else by its
+# pushes, each a value a jump pops of the same type and count as it pushes, as br_if leaves the values its label
+# takes, or the first of those it pops where it pushes them less the last, as br_on_non_null, kept as it was, and every
+# other taking `value`. a call, whose callee the walk does not read, leaves what it
+# pushes, every entry and every address secret when anything is, unless `model` states its callee, when `value` is its
+# join: what it pushes takes that, or holds no secret where `followed` says its results follow arguments holding none,
+# and `modeled` has left the memory
+pub fun apply_stream(w: *Walk, p: *Point, ins: *codec.Decoded, fp: *footprint.Footprint, s: *Shape, value: bool, model: *Call, followed: bool) err[A.Error] {
+    var i: u32 = 0;
+    for (i < fp.entries.len) {
+        val n: *effect.Entry = ?fp.entries.at[i];
+        if ((n.role & operand.WRITE) != 0) {
+            val opt_entry_key: opt[u64] = entry_key(ins, n.operand);
+            rewritten(p, opt_entry_key);
+            if (sel opt_entry_key.some) {
+                val err_set: err[A.Error] = set_entry(p, opt_entry_key.some, value);
+                if (sel err_set.err) { ret err_set; }
+            }
+            # a write through an operand holding no id may reach any entry
+            or (value) {
+                p.except = true;
+                vector.truncate[u64](?p.entries, 0);
+            }
+        }
+        i = i + 1;
+    }
+    val sig:    *effect.Signature = ?fp.signature;
+    val bottom: usize             = p.stack.len - pop_count(w, s, sig);
+    vector.truncate[bool](?w.popped, 0);
+    var k: usize = bottom;
+    for (k < p.stack.len) {
+        val res_pushed: res[usize, A.Error] = vector.push[bool](?w.popped, p.stack.data[k]);
+        if (sel res_pushed.err) { ret err[A.Error].err{res_pushed.err}; }
+        k = k + 1;
+    }
+    vector.truncate[bool](?p.stack, bottom);
+    if (effect.opens(fp.structure)) {
+        var at: usize = 0;
+        i = 0;
+        for (i < sig.pops.len) {
+            val n: usize = w.counts.data[s.counts + i]::usize;
+            if (pushed_again(sig, sig.pops.at[i])) {
+                k = 0;
+                for (k < n) {
+                    val res_pushed: res[usize, A.Error] = vector.push[bool](?p.stack, w.popped.data[at + k]);
+                    if (sel res_pushed.err) { ret err[A.Error].err{res_pushed.err}; }
+                    k = k + 1;
+                }
+            }
+            at = at + n;
+            i  = i + 1;
+        }
+        ret err[A.Error].ok{};
+    }
+    i = 0;
+    for (i < sig.pushes.len) {
+        val n:    usize          = w.counts.data[s.counts + sig.pops.len + i]::usize;
+        val ref:  effect.TypeRef = sig.pushes.at[i];
+        var from: usize          = NO_OFFSET;
+        if (fp.control.transfer == effect.JUMP) {
+            var at: usize = 0;
+            var j:  u32   = 0;
+            for (j < sig.pops.len) {
+                val m: usize = w.counts.data[s.counts + j]::usize;
+                if (kept_of(ref, n, sig.pops.at[j], m)) { from = at; }
+                at = at + m;
+                j  = j + 1;
+            }
+        }
+        k = 0;
+        for (k < n) {
+            var held: bool = value;
+            if (from != NO_OFFSET) { held = w.popped.data[from + k]; }
+            val res_pushed: res[usize, A.Error] = vector.push[bool](?p.stack, held);
+            if (sel res_pushed.err) { ret err[A.Error].err{res_pushed.err}; }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    if (fp.control.transfer == effect.CALL && model != nil) {
+        results_pushed(p, model, value, followed, p.stack.len - bottom);
+        ret err[A.Error].ok{};
+    }
+    if (fp.control.transfer == effect.CALL) {
+        var secret: bool = value || p.anywhere || p.held.len > 0 || any_entry(p);
+        k = 0;
+        for (k < p.stack.len) {
+            if (p.stack.data[k]) { secret = true; }
+            k = k + 1;
+        }
+        var word: usize = 0;
+        for (word < w.words) {
+            if (p.taint.data[word] != 0) { secret = true; }
+            word = word + 1;
+        }
+        if (secret) {
+            k = p.stack.len - push_count(w, s, sig);
+            for (k < p.stack.len) {
+                p.stack.data[k] = true;
+                k               = k + 1;
+            }
+            p.except = true;
+            vector.truncate[u64](?p.entries, 0);
+            vector.truncate[Held](?p.public, 0);
+            everywhere(p);
+        }
+    }
+    ret err[A.Error].ok{};
+}
+
+# how many values the shape `s` of an instruction of signature `sig` pushes
+fun push_count(w: *Walk, s: *Shape, sig: *effect.Signature) usize {
+    var n: usize = 0;
+    var i: u32   = 0;
+    for (i < sig.pushes.len) {
+        n = n + w.counts.data[s.counts + sig.pops.len + i]::usize;
+        i = i + 1;
+    }
+    ret n;
+}
+
+# whether `positions` names the value at `depth`, the last bit standing for every value past it
+pub fun names_depth(positions: operand.Positions, depth: usize) bool {
+    var bit: usize = depth;
+    if (bit > 31) { bit = 31; }
+    ret ((positions >> bit::u32) & 1) != 0;
+}
+
+# the `pushed` values a call of a typed stream modeled by `c` left on top of the stack in `p`, as its callee's declaration
+# states them where it states them: as each bit states where the call trusts its callee, else secret where the bit or
+# the join `joined` is, and none where `followed` says they follow arguments holding none
+fun results_pushed(p: *Point, c: *Call, joined: bool, followed: bool, pushed: usize) {
+    val opt_stack: opt[operand.Positions] = c.results.stack;
+    if (sel opt_stack.none) { ret; }
+    var d: usize = 0;
+    for (d < pushed) {
+        var held: bool = names_depth(opt_stack.some, d);
+        if (!c.stated && joined) { held = true; }
+        if (followed)            { held = false; }
+        p.stack.data[p.stack.len - 1 - d] = held;
+        d                                 = d + 1;
+    }
+}

@@ -1,0 +1,332 @@
+use masc.codec;
+use masc.core.effect;
+use masc.core.field;
+use masc.core.footprint;
+use masc.core.operand;
+use masc.core.query;
+use masc.core.register;
+use masc.core.row;
+use masc.walk.address.built;
+use masc.walk.api.Access;
+use masc.walk.api.Call;
+use masc.walk.api.Seed;
+use masc.walk.memory.covered;
+use masc.walk.memory.exact;
+use masc.walk.memory.gather;
+use masc.walk.memory.in_frame;
+use masc.walk.memory.inside;
+use masc.walk.memory.is_private;
+use masc.walk.memory.may_alias;
+use masc.walk.memory.secret_global;
+use masc.walk.memory.span;
+use masc.walk.memory.symbolic;
+use masc.walk.model.ENTRY;
+use masc.walk.model.Held;
+use masc.walk.model.NO_POINT;
+use masc.walk.model.Point;
+use masc.walk.model.Pointed;
+use masc.walk.model.Pointing;
+use masc.walk.model.Span;
+use masc.walk.model.Touch;
+use masc.walk.model.Walk;
+use masc.walk.points.failed;
+use masc.walk.points.same;
+use masc.walk.points.set_bit;
+use masc.walk.registers.row_index;
+use masc.walk.registers.tainted;
+use masc.walk.registers.wide;
+use A: std.allocator;
+use std.collections.vector;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+
+# whether the walk places the extent `h` in an object it names: off a symbol's address, or in the frame off the stack
+# pointer's value on entry
+pub fun pinned(w: *Walk, h: *Held) bool {
+    ret symbolic(h) || in_frame(w, h);
+}
+
+# whether access seed `a` names touch `t`
+pub fun names_touch(w: *Walk, a: *Access, t: *Touch) bool {
+    if (sel a.access.operand) {
+        val op: u8 = built(w, a.access.operand);
+        ret op != field.NO_OPERAND && op == t.named;
+    }
+    if (sel a.access.index) { ret a.access.index == t.index; }
+    ret false;
+}
+
+# touch `t` of the instruction walked seeded by the access seeds naming it, secret when any of them is, placed or not:
+# a store follows its seed wherever it writes, and a read the walk places follows its extents (`reads_secret`). one no
+# access seed names, which the walk places off no symbol and in no frame slot, takes the statement a pointer seed makes
+# under `p` of the register value it is off (`pointee`)
+pub fun take_seed(w: *Walk, p: *Point, t: *Touch) {
+    var i: u32 = w.stated.data[w.at];
+    for (i != NO_POINT) {
+        val sd: Seed = w.secrets.at[i];
+        if (sel sd.access) {
+            var a: Access = sd.access;
+            if (names_touch(w, ?a, t)) {
+                t.seeded = true;
+                if (a.secret) { t.secret = true; }
+            }
+        }
+        i = w.sowing.data[i];
+    }
+    if (t.seeded || pinned(w, ?t.at)) { ret; }
+    val opt_pointee: opt[bool] = pointee(p, ?t.at);
+    if (sel opt_pointee.some) {
+        t.seeded = true;
+        t.secret = opt_pointee.some;
+    }
+}
+
+# what a pointer seed states under `p` of the memory extent `h` is off: the secrecy it states when `h` is off a register
+# value `p` holds the statement for, none for any other
+fun pointee(p: *Point, h: *Held) opt[bool] {
+    if (h.base == effect.NO_ROW || h.symbol != operand.NO_SYMBOL) { ret opt[bool].none{}; }
+    var k: usize = 0;
+    for (k < p.pointed.len) {
+        val x: *Pointed = ?p.pointed.data[k];
+        if (x.row == h.base && x.version == h.version) { ret opt[bool].some{x.secret}; }
+        k = k + 1;
+    }
+    ret opt[bool].none{};
+}
+
+# the statements `ins`, at `at`, makes under `r` of the registers it writes, into `w.stating`: the one a pointer seed
+# at `at` states of the register it resolved, where its slot holds what the binding states (`bound_intact`), and one for
+# each register it writes as a relation of its row states it, from a register whose value under `r` a pointer seed
+# states plus what a public operand adds, as the base an access writes back or an offset added to the pointer: an
+# address off it reaches the storage the seed's does, as an access off the seeded value at that offset or index would,
+# the language leaving one past that storage undefined
+pub fun carry_pointers(w: *Walk, r: *Point, at: usize, ins: *codec.Decoded) err[A.Error] {
+    vector.truncate[Pointed](?w.stating, 0);
+    if (w.pointing.len == 0) { ret err[A.Error].ok{}; }
+    val version: u64   = at::u64 * 2 + 1;
+    var k:       usize = 0;
+    for (k < w.pointing.len) {
+        val x: *Pointing = ?w.pointing.data[k];
+        k = k + 1;
+        if (x.at != at::u64 || x.row == effect.NO_ROW || !bound_intact(w, r, ?w.touches.data[0].at)) { cnt; }
+        val res_stated: res[usize, A.Error] = vector.push[Pointed](?w.stating, Pointed{row: x.row, version: version, secret: x.secret});
+        if (sel res_stated.err) { ret err[A.Error].err{res_stated.err}; }
+    }
+    val e:      *effect.Effect = ins.inst.row.effect;
+    val values: operand.Values = operand.Values{at: ins.inst.values, len: ins.inst.count};
+    var i:      u32            = 0;
+    for (i < e.relations.len) {
+        val rel: *effect.Relation = ?e.relations.at[i];
+        i = i + 1;
+        if (sel rel.holds.number) { cnt; }
+        val opt_ends: opt[query.Ends] = query.ends(w.file, rel, values);
+        if (sel opt_ends.none) { cnt; }
+        val opt_row_index: opt[u32] = row_index(w, opt_ends.some.to);
+        val opt_from:      opt[u32] = row_index(w, opt_ends.some.from);
+        if (sel opt_row_index.none)                                                     { cnt; }
+        if (sel opt_from.none)                                                          { cnt; }
+        if (!wide(w, opt_row_index.some) || !wide(w, opt_from.some))                    { cnt; }
+        if (opt_ends.some.added != register.NONE && tainted(w, r, opt_ends.some.added)) { cnt; }
+        val source:     Held      = Held{base: opt_from.some, version: r.versions.data[opt_from.some], symbol: operand.NO_SYMBOL, slot: false, offset: 0, length: 0, indexed: false, apart: false};
+        val opt_stated: opt[bool] = pointee(r, ?source);
+        if (sel opt_stated.none) { cnt; }
+        val res_pushed: res[usize, A.Error] = vector.push[Pointed](?w.stating, Pointed{row: opt_row_index.some, version: version, secret: opt_stated.some});
+        if (sel res_pushed.err) { ret err[A.Error].err{res_pushed.err}; }
+    }
+    ret err[A.Error].ok{};
+}
+
+# the register row each pointer seed at `at` names resolved from `ins`, once `w.touches` holds its touches: the one
+# register it writes and does not read, as wide as the stack pointer, where its one access reads and writes nothing.
+# an instruction of any other shape leaves the seed naming no row, so it states nothing
+pub fun resolve_pointers(w: *Walk, at: usize, ins: *codec.Decoded, fp: *footprint.Footprint) {
+    var k: usize = 0;
+    for (k < w.pointing.len) {
+        val x: *Pointing = ?w.pointing.data[k];
+        k = k + 1;
+        if (x.at != at::u64 || x.row != effect.NO_ROW)                                  { cnt; }
+        if (w.touches.len != 1 || !w.touches.data[0].reads || w.touches.data[0].writes) { cnt; }
+        val r:     *operand.Operand = ins.inst.row.operands.at;
+        var found: u32              = effect.NO_ROW;
+        var count: u32              = 0;
+        var op:    u32              = 0;
+        for (op < ins.inst.count) {
+            val v: operand.Value = ins.inst.values[op];
+            if (sel v.register) {
+                val role: operand.Role = fp.roles.at[op];
+                if ((role & operand.WRITE) != 0) {
+                    count = count + 1;
+                    val opt_row: opt[u32] = row_index(w, v.register);
+                    if ((role & operand.READ) == 0) {
+                        if (sel opt_row.some) { found = opt_row.some; }
+                    }
+                }
+            }
+            op = op + 1;
+        }
+        if (count == 1 && found != effect.NO_ROW && wide(w, found)) { x.row = found; }
+    }
+}
+
+# whether the slot `slot` a binding's pointer is loaded from holds under `p` what the binding states of it: no inline
+# block's store the walk places in the frame may have written it, and none it does not place, nor a call writing memory,
+# may have reached it, which a private slot is out of reach of. the compiler's own stores of the slot store a value of
+# the local's type, an inline block's any value
+fun bound_intact(w: *Walk, p: *Point, slot: *Held) bool {
+    if (p.unbound && !is_private(w, slot)) { ret false; }
+    var i: usize = 0;
+    for (i < p.rebound.len) {
+        if (may_alias(w, ?p.rebound.data[i], slot)) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# whether `p` holds the pointer statement `x` already
+pub fun stated_of(p: *Point, x: *Pointed) bool {
+    var i: usize = 0;
+    for (i < p.pointed.len) {
+        val y: *Pointed = ?p.pointed.data[i];
+        if (y.row == x.row && y.version == x.version && y.secret == x.secret) { ret true; }
+        i = i + 1;
+    }
+    ret false;
+}
+
+# the pointer statements of `p` after the instruction walked at `at`, as `apply` left it: those it makes (`w.stating`)
+# added, each kept once its register is written again, as an extent off a register a relation moved from it is named
+# off the value it was moved from, the frame extents an inline block's store wrote rebound, or every slot that is not
+# private for one the walk does not place in the frame, as for a call `callee` that writes memory, and a rebound extent
+# a store of the compiler's own covers exactly bound again, as it stores a value of its local's type
+pub fun state_pointers(w: *Walk, p: *Point, at: usize, fp: *footprint.Footprint, callee: *Call) err[A.Error] {
+    var i: usize = 0;
+    for (i < w.stating.len) {
+        if (stated_of(p, ?w.stating.data[i])) {
+            i = i + 1;
+            cnt;
+        }
+        val res_stated: res[usize, A.Error] = vector.push[Pointed](?p.pointed, w.stating.data[i]);
+        if (sel res_stated.err) { ret err[A.Error].err{res_stated.err}; }
+        i = i + 1;
+    }
+    val inline: bool = inlined(w, at);
+    i = 0;
+    for (i < w.touches.len) {
+        val t: *Touch = ?w.touches.data[i];
+        i = i + 1;
+        if (!t.writes)                     { cnt; }
+        if (inline && !in_frame(w, ?t.at)) { p.unbound = true; }
+        or (inline) {
+            val res_rebound: res[bool, A.Error] = rebind(p, t.at);
+            if (sel res_rebound.err) { ret err[A.Error].err{res_rebound.err}; }
+        }
+        or (in_frame(w, ?t.at) && exact(?t.at)) {
+            var left: usize = 0;
+            var n:    usize = 0;
+            for (n < p.rebound.len) {
+                if (!inside(?p.rebound.data[n], ?t.at)) {
+                    p.rebound.data[left] = p.rebound.data[n];
+                    left                 = left + 1;
+                }
+                n = n + 1;
+            }
+            vector.truncate[Held](?p.rebound, left);
+        }
+    }
+    if (fp.control.transfer == effect.CALL && (callee == nil || !callee.keeps)) { p.unbound = true; }
+    ret err[A.Error].ok{};
+}
+
+# `h` added to the frame extents `p` holds rebound, unless one holds every byte of it already
+# ---
+# ret: whether they changed
+pub fun rebind(p: *Point, h: Held) res[bool, A.Error] {
+    var i: usize = 0;
+    for (i < p.rebound.len) {
+        if (same(?p.rebound.data[i], ?h) || inside(?h, ?p.rebound.data[i])) { ret res[bool, A.Error].ok{false}; }
+        i = i + 1;
+    }
+    val err_gathered: err[A.Error] = gather(?p.rebound, h);
+    if (sel err_gathered.err) { ret failed[bool](err_gathered.err); }
+    ret res[bool, A.Error].ok{true};
+}
+
+# whether touch `t` of an inline block's instruction writes a slot the frame code saves a register in, which the epilogue
+# restores into the register its caller keeps a value in. a touch past the function's own frame, or at an offset or of
+# a length the walk does not know, is placed nowhere already (`confine`)
+pub fun lands_on_frame(w: *Walk, t: *Touch) bool {
+    if (!t.writes || !in_frame(w, ?t.at)) { ret false; }
+    var i: usize = 0;
+    for (i < w.saves.len) {
+        if (may_alias(w, ?w.saves.data[i], ?t.at)) { ret true; }
+        i = i + 1;
+    }
+    ret false;
+}
+
+# whether touch `t`, which the walk places in the frame and no access seed states, reads bytes below the stack
+# pointer's value on entry the function has not written, which may hold what an earlier call left, a secret among it:
+# where no store of the function's own placed exactly there wrote them, nor a declassify point made them public. an inline
+# block's touch past the function's own frame is placed nowhere already (`confine`), and what the convention passes
+# above it, its incoming arguments, is seeded as its declaration states. an access the producer states reads what its
+# extents hold, as the type it reads through says what the bytes are. one off the aligned origin is below the entry
+# stack pointer wherever its span reaches below it, and no part of it is taken as above
+pub fun unwritten(w: *Walk, p: *Point, t: *Touch) bool {
+    if (t.seeded)                         { ret false; }
+    if (t.at.indexed || t.at.length == 0) { ret true; }
+    # a typed stream's frame lies wholly above its base, every byte of it the function's own
+    if (w.stream != nil) { ret !covered(?t.at, ?p.written) && !covered(?t.at, ?p.public); }
+    val reach: Span = span(w, ?t.at);
+    if (reach.low >= 0) { ret false; }
+    var below: Held = t.at;
+    if (t.at.version == ENTRY && reach.high > 0) { below.length = (0 - t.at.offset)::u64; }
+    ret !covered(?below, ?p.written) && !covered(?below, ?p.public);
+}
+
+# the frame bytes store `t` writes into what `p` holds the function wrote: the bytes it places exactly, or the whole
+# range of a store a within seed places, which its loop writes every byte of before it leaves
+pub fun wrote(w: *Walk, p: *Point, t: *Touch) err[A.Error] {
+    if (!in_frame(w, ?t.at)) { ret err[A.Error].ok{}; }
+    if (exact(?t.at))        { ret gather(?p.written, t.at); }
+    if (!t.ranged)           { ret err[A.Error].ok{}; }
+    var range: Held = t.at;
+    range.within = false;
+    ret gather(?p.written, range);
+}
+
+# whether a store of a secret through touch `t`, which no access seed or pointer seed states, is refused: one the walk
+# places in the frame follows the extent rule, as one off a symbol does into a global a seed states secret, and every
+# other is memory whose secrecy nothing states, which a type may call public
+pub fun unstated(w: *Walk, t: *Touch) bool {
+    if (in_frame(w, ?t.at)) { ret false; }
+    if (symbolic(?t.at))    { ret !secret_global(w, ?t.at); }
+    ret true;
+}
+
+# register row `row` and every row sharing storage with it marked in `into`, one bit per row
+pub fun mark_overlapping(w: *Walk, row: u32, into: *u64) err[A.Error] {
+    set_bit(into, row, true);
+    val res_span: res[register.Span, A.Error] = register.overlapping(?w.overlaps, row);
+    if (sel res_span.err) { ret err[A.Error].err{res_span.err}; }
+    var k: u32 = 0;
+    for (k < res_span.ok.count) {
+        set_bit(into, w.overlaps.rows.data[res_span.ok.first + k], true);
+        k = k + 1;
+    }
+    ret err[A.Error].ok{};
+}
+
+# whether an inline seed names the instruction starting at `at`
+pub fun inlined(w: *Walk, at: usize) bool {
+    var k: usize = 0;
+    for (k < w.inlined.len) {
+        if (w.inlined.data[k] == at::u64) { ret true; }
+        k = k + 1;
+    }
+    ret false;
+}

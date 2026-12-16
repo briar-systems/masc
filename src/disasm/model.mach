@@ -1,0 +1,346 @@
+use masc.asm.core;
+use masc.codec.narrow;
+use cmp: masc.core.compress;
+use masc.core.field;
+use masc.core.fill;
+use masc.core.inst;
+use masc.core.mode;
+use masc.core.operand;
+use masc.core.relax;
+use masc.core.row;
+use masc.core.set;
+use masc.core.state;
+use masc.core.stating;
+use core_syntax: masc.core.syntax;
+use masc.emit.cfi;
+use lines: masc.emit.line;
+use masc.format.dialect;
+use mink.base.fail;
+use mink.format.contract;
+use mink_pair: mink.format.pair;
+use mink.format.registry;
+use mink_object: mink.model.object;
+use mink_reloc:  mink.model.reloc;
+use A:           std.allocator;
+use std.collections.vector;
+use std.types.bool.bool;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.view.View;
+
+# the records a refusal is in: the section it was found in, by its index, or the module the format builds from the
+# object, its offset one in the bytes the format writes of the module. a refusal of the object as a whole is in neither
+pub val IN_SECTION: str = "section";
+
+pub val IN_MODULE: str = "module";
+
+# bytes of raw data on one line
+pub val PER_LINE: usize = 16;
+
+# the handle a probe gives the operand it tries
+pub val PROBE: u32 = 1;
+
+# a place a label is printed at
+# ---
+# section: the section's index
+# offset:  the offset within it
+# handle:  the symbol handle the label spells, or for an anchor its number after the stem
+pub rec Label {
+    section: u32;
+    offset:  u64;
+    handle:  u32;
+}
+
+# a relocation at its place
+pub rec Site {
+    section: u32;
+    offset:  u64;
+    reloc:   u32;
+}
+
+# a mapping symbol at its place
+# ---
+# code:  whether it marks where code starts, else where data does
+# basis: for a code mark, the basis the code after it is read under, by its index among the disassembly's bases
+# name:  its symbol's name
+pub rec Mapped {
+    section: u32;
+    offset:  u64;
+    code:    bool;
+    basis:   usize;
+    name:    View;
+}
+
+# a relocation kind and a set-local fixup kind bound to it on the object's architecture
+# ---
+# kind:    the relocation kind an object read holds where the fixup was written: the bound one, or the one the format
+#          reads its record back as where it writes the bound one by a record of another kind, as coff writes a branch
+#          by IMAGE_REL_AMD64_REL32 and reads that back as a place-relative 32-bit relocation
+# written: the relocation kind it is bound to
+# fixup:   the fixup kind
+# refines: the kind a symbol states that the encoder writes as this one, NO_FIXUP for none (`core_fixup.Binding`)
+pub rec Bound {
+    kind:    *mink_reloc.Kind;
+    written: *mink_reloc.Kind;
+    fixup:   operand.FixupKind;
+    refines: operand.FixupKind;
+}
+
+# what a relocation refers to, as the text names it
+pub rec Aimed {
+    handle: u32;
+    addend: i64;
+}
+
+# one instruction of a statement as decoded
+# ---
+# at:     its offset in the section
+# len:    its length
+# values: its operand values, then its list members, grown to what the instruction holds
+pub rec Step {
+    at:     u64;
+    len:    usize;
+    ins:    inst.Inst;
+    values: vector.Vector[operand.Value];
+}
+
+# the most scopes a disassembly tries, the object's included, and the most of the dialect's narrowings it combines
+pub val MAX_SCOPES: usize = 64;
+
+pub val MAX_COMBINED: u32 = 6;
+
+# a selection statements are read back under: the object's, or a combination of the dialect's narrowings of it
+# ---
+# v:     its context
+# fills: the code fill patterns it admits, longest first
+# mask:  its narrowings, one bit each by the directive's index, none for the object's own selection
+# kept:  the narrowed context it owns, nil for the object's
+# basis: the selection it narrows, by its index among the disassembly's bases
+# slot:  its place among its basis's scopes
+pub rec Scope {
+    v:     *state.Context;
+    fills: vector.Vector[*fill.Pattern];
+    mask:  u64;
+    kept:  *narrow.Narrowed;
+    basis: usize;
+    slot:  usize;
+}
+
+# a selection the scopes of a stretch of code narrow: the object's, or one a code mark names, as risc-v's
+# `$xrv64i2p1_c2p0` names the selection the code after it was written under, which the text restates by the dialect's
+# restatement, `.option arch, rv64i2p1_c2p0`, written in the mark's own spelling
+# ---
+# first:   its first scope, its own selection unnarrowed
+# members: its scopes by their index among the disassembly's, the first first, then those narrowing it that `scopes_of`
+#          makes, then those a widening makes the first time the code needs their narrowings
+# text:    the spelling the restatement writes, the mark's, empty for a basis no mark names, which the restatement
+#          spells by its own selection
+# kept:    the context it owns, nil for the object's
+pub rec Basis {
+    first:   usize;
+    members: vector.Vector[usize];
+    text:    View;
+    kept:    *narrow.Narrowed;
+}
+
+# what a scoped attempt writes
+# ---
+# STATEMENT: an instruction statement
+# REALIGN:   the alignment a realign marker states
+# PAIR:      a sequence binding the label at its first instruction itself, as `lla`, under `Disasm.here`
+pub def Attempt: u8;
+
+pub val STATEMENT: Attempt = 0;
+
+pub val REALIGN: Attempt = 1;
+
+pub val PAIR: Attempt = 2;
+
+# the state of one disassembly
+# ---
+# v:          the view of the scope being tried
+# cut:        where a linker may cut the object's format's files, which bounds the distances a reassembly resolves
+# modes:      the assembler modes the text written so far ends under
+# pushed:     the modes the push of the scope in force saved, which its pop restores
+# labels:     every label, in place order
+# sites:      every relocation, in place order
+# anchors:    the labels the disassembler states, in place order, each numbered after the stem
+# folded:     per symbol, the weak external whose default definition it is, plus one, 0 for a symbol that is none
+# restated:   per section, the keyed directive a coff literal comdat is restated by, none for any other section
+# stands:     per symbol, the handle of the label that stands for a restated literal's leader, 0 for any other symbol
+# object:     the object's name its folded defaults are named after, which the text states by `.object`, empty for none
+# marks:      the object's mapping symbols, in place order
+# marked:     the set's rows that take a marker operand, which a decoded instruction a marker relocation lies at is tried as
+# expansions: the set's compressions indexed by shorter row, which a compressed instruction is printed by the alias
+#             of the row it expands to through
+# refs:       per handle, less one, how many relocations name it
+# here:       the label a PAIR attempt's sequence binds at its first instruction
+# mapping:    the mapping symbols the text's assembler writes, none where the pair of its format states none
+# mi:         the next mapping symbol to read
+# headed:     whether a section's text opens with the directive that enters it, which a module's stream has none of
+# stating:    what the statement being tried may leave to `.reloc`: NONE_STATED, the relocations no operand of it takes
+#             (UNTAKEN_STATED), or every relocation (ALL_STATED)
+# stated:     the relocations, by their index among the sites, the statement that last read back leaves to `.reloc`
+# traits:     how the object's format holds its traits, which names the sections the text never states
+# relocs:     the object's format's relocation rows for its architecture, the registry's refusal for a format with none
+# bound:      the set's bindings in order of relocation kind
+# fills:      the code fill patterns of the scope being tried
+# scopes:     the object's scope first, then each combination of the narrowings the object's selection is narrowed by
+# now:        the scope in force, which the text written so far ends under
+# under:      the basis the push of the scope in force saved, which its pop puts back
+# bases:      the selections scopes narrow, the object's first, then each another code mark names or a statement widens the
+#             selection to, once each
+# basis:      the basis of the code being read, as the code mark before it names it or a statement since widened it
+# read:       how many instructions the statement that last read back holds
+# cleared:    every section's bytes as the builder encodes them, each field its format holds a relocation's addend in
+#             cleared, as the format writes the addend there from the relocation
+# starts:     per section, where its bytes start in `cleared`, empty until they are made
+# count:      how many symbols the object has, the handles past it naming anchors
+# byte:       the one-byte data directive, none for a set whose dialect has none, as spir-v's, whose bytes print only as
+#             statements
+# li, ri:   the next label and the next relocation to print
+# apart:    the unique numbers given so far, the last of them the latest
+# full:     whether the output failed to grow
+# forms:    whether instructions are spelled by their rows' own forms
+# named:    the handles the statement being verified names, which its parse resolves
+# frames:   the object's frames in the order the text begins them
+# fi:       the next frame to begin, the open one before it
+# open:     whether a frame is begun and not yet ended
+# si:       the next rule of the open frame to write
+# spelling: how the object's format writes a frame to its runtime unwind table
+pub rec Disasm {
+    a:          *A.Allocator;
+    s:          *set.Set;
+    v:          *state.Context;
+    syntax:     *core_syntax.Syntax;
+    dialect:    *dialect.Dialect;
+    naming:     *contract.Naming;
+    cut:        contract.Cut;
+    modes:      mode.State;
+    pushed:     mode.State;
+    o:          *mink_object.Object;
+    out:        *vector.Vector[u8];
+    labels:     vector.Vector[Label];
+    sites:      vector.Vector[Site];
+    anchors:    vector.Vector[Label];
+    folded:     vector.Vector[u32];
+    restated:   vector.Vector[Restated];
+    stands:     vector.Vector[u32];
+    object:     View;
+    marks:      vector.Vector[Mapped];
+    marked:     vector.Vector[*row.Row];
+    expansions: cmp.Expansions;
+    refs:       vector.Vector[u32];
+    here:       u32;
+    mapping:    opt[*mink_pair.Mapping];
+    mi:         usize;
+    headed:     bool;
+    stating:    u8;
+    stated:     vector.Vector[usize];
+    traits:     *contract.TraitCodec;
+    relocs:     res[registry.Relocations, fail.Fail];
+    bound:      vector.Vector[Bound];
+    fills:      *vector.Vector[*fill.Pattern];
+    scopes:     vector.Vector[Scope];
+    now:        usize;
+    under:      usize;
+    bases:      vector.Vector[Basis];
+    basis:      usize;
+    read:       u32;
+    bytes:      vector.Vector[u8];
+    cleared:    vector.Vector[u8];
+    starts:     vector.Vector[usize];
+    fixups:     vector.Vector[field.Fixup];
+    symbols:    core_syntax.Symbols;
+    count:      u32;
+    byte:       opt[str];
+    li:         usize;
+    ri:         usize;
+    apart:      u64;
+    full:       bool;
+    forms:      bool;
+    named:      [relax.MAX_STEPS]u32;
+    names:      u32;
+    scratch:    [core_syntax.MAX_ANONYMOUS + 10]u8;
+    steps:      [relax.MAX_STEPS]Step;
+    stores:     core_syntax.Stores;
+    rows:       vector.Vector[Located];
+    xi:         usize;
+    spoken:     lines.Spoken;
+    pending:    bool;
+    frames:     vector.Vector[Framed];
+    fi:         usize;
+    open:       bool;
+    si:         usize;
+    spelling:   cfi.Spelling;
+}
+
+# a frame of the object at its place
+# ---
+# section:  the section of its function
+# index:    its index among the object's frames
+# start:    where it begins in the section
+# end:      where it ends
+# function: the handle of the label its `.cfi_startproc` follows
+pub rec Framed {
+    section:  u32;
+    index:    usize;
+    start:    u64;
+    end:      u64;
+    function: u32;
+}
+
+# a line row at its place, `order` its place among the object's rows, which keeps rows at one offset in their order
+pub rec Located {
+    section: u32;
+    offset:  u64;
+    order:   usize;
+    loc:     lines.Location;
+}
+
+# where a field operand is relocated when it holds a symbol that states no fixup kind
+# ---
+# offset: the field's offset from the instruction's start
+# kind:   the fixup kind the encoder gives the symbol there, as x86's pc-relative kind for a rip-relative address
+pub rec Probed {
+    offset: usize;
+    kind:   operand.FixupKind;
+}
+
+# the most bytes and fixups of one instruction `implied_by` compares
+pub val IMPLIED_BYTES: usize = 32;
+
+pub val IMPLIED_FIXUPS: usize = 8;
+
+# what a statement may leave to `.reloc`: nothing, the relocations no operand of it takes, or all of them
+pub val NONE_STATED: u8 = 0;
+
+pub val UNTAKEN_STATED: u8 = 1;
+
+pub val ALL_STATED: u8 = 2;
+
+# the most marked rows a decoded instruction is tried as
+pub val MARKED_TRIED: u32 = 4;
+
+# the most bytes an encoding `instructed` states through the raw form takes, the width of an immediate
+pub val RAW_BYTES: u64 = 8;
+
+# the longest selection spelling a code mark is read with
+pub val MARK_SPELLING: usize = 512;
+
+# a section restated by a keyed directive
+# ---
+# keyed:   the directive, `.strings` or `.constants` (`core.KEYED`), nil for a section stated as it is
+# entsize: its element size
+pub rec Restated {
+    keyed:   *core.Keyed;
+    entsize: u64;
+}
+
+# an instruction decoded where the code of a section is read for its targets
+pub rec Decoded {
+    at:  u64;
+    len: u64;
+}

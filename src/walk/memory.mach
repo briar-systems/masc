@@ -1,0 +1,630 @@
+use masc.core.effect;
+use masc.core.operand;
+use masc.walk.api.Aligned;
+use masc.walk.api.Global;
+use masc.walk.api.Seed;
+use masc.walk.api.Site;
+use masc.walk.model.ALIGNED;
+use masc.walk.model.ENTRY;
+use masc.walk.model.Held;
+use masc.walk.model.Point;
+use masc.walk.model.Span;
+use masc.walk.model.Walk;
+use masc.walk.points.failed;
+use masc.walk.points.key;
+use masc.walk.points.same;
+use A: std.allocator;
+use std.collections.vector;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+
+# whether a site of the code walked names `symbol` as one the program never writes (`Site.constant`)
+fun constant_symbol(w: *Walk, symbol: u32) bool {
+    var i: u32 = 0;
+    for (i < w.code.sites.len) {
+        val st: *Site = ?w.code.sites.at[i];
+        if (st.symbol == symbol && st.constant) { ret true; }
+        i = i + 1;
+    }
+    ret false;
+}
+
+# whether `h` is off a symbol's address
+pub fun symbolic(h: *Held) bool {
+    ret h.base == effect.NO_ROW && h.symbol != operand.NO_SYMBOL;
+}
+
+# whether the walk places `h` in the frame, off the stack pointer's value on entry or off the aligned origin, or in code
+# of a typed stream off the value of the entry the frame statements state holds the frame's base (`Origin.base`)
+pub fun in_frame(w: *Walk, h: *Held) bool {
+    if (w.stream != nil) {
+        if (sel w.framing.none)                                  { ret false; }
+        if (h.symbol != operand.NO_SYMBOL || h.version != ENTRY) { ret false; }
+        ret key(h.space, h.base) == w.framing.some;
+    }
+    if (w.stack == effect.NO_ROW || h.base != w.stack) { ret false; }
+    ret h.version == ENTRY || (h.version == ALIGNED && sel w.aligned.some);
+}
+
+# the bytes off the stack pointer's value on entry extent `h`, in the frame and of known offset and length, may cover
+pub fun span(w: *Walk, h: *Held) Span {
+    if (sel w.aligned.some) {
+        val a: Aligned = w.aligned.some;
+        if (h.version == ALIGNED) { ret Span{low: a.offset + h.offset - (a.align - 1)::i64, high: a.offset + h.offset + h.length::i64}; }
+    }
+    ret Span{low: h.offset, high: h.offset + h.length::i64};
+}
+
+# whether the walk places `h`: off a register's value or a symbol's address
+pub fun located(h: *Held) bool {
+    ret h.base != effect.NO_ROW || h.symbol != operand.NO_SYMBOL;
+}
+
+# whether the walk places every byte of `h` at an offset and of a length it knows off one register's value, so a store
+# there leaves exactly those bytes holding what it wrote. an extent off a symbol is not, as a global's seed holds for the
+# whole function, and nor is one an access is known only to lie within
+pub fun exact(h: *Held) bool {
+    ret h.base != effect.NO_ROW && h.symbol == operand.NO_SYMBOL && !h.indexed && !h.within && h.length != 0;
+}
+
+# `h` added to what `p` holds, as `holds` adds it
+pub fun hold(w: *Walk, p: *Point, h: Held) err[A.Error] {
+    val res_held: res[bool, A.Error] = holds(w, p, h);
+    if (sel res_held.err) { ret err[A.Error].err{res_held.err}; }
+    ret err[A.Error].ok{};
+}
+
+# `h` added to what `p` holds unless an extent it holds already holds every byte of it, and joined into one it
+# overlaps or meets of the same register's version or symbol, which together hold exactly the bytes the two did, so a
+# run of stores holds one extent and not one per store. one an access is known only to lie within is held whole
+# ---
+# ret: whether what `p` holds changed
+pub fun holds(w: *Walk, p: *Point, given: Held) res[bool, A.Error] {
+    var h: Held = given;
+    h.within = false;
+    var i: usize = 0;
+    for (i < p.held.len) {
+        val g: *Held = ?p.held.data[i];
+        if (same(g, ?h) || (g.apart == h.apart && inside(?h, g))) { ret res[bool, A.Error].ok{false}; }
+        i = i + 1;
+    }
+    i = 0;
+    for (i < p.held.len) {
+        if (joins(w, ?p.held.data[i], ?h)) {
+            widen(?p.held.data[i], ?h);
+            absorb(w, ?p.held, i, true);
+            ret res[bool, A.Error].ok{true};
+        }
+        i = i + 1;
+    }
+    val res_pushed: res[usize, A.Error] = vector.push[Held](?p.held, h);
+    if (sel res_pushed.err) { ret failed[bool](res_pushed.err); }
+    ret res[bool, A.Error].ok{true};
+}
+
+# whether `g` and `h` join into one extent holding exactly their bytes: both placed off one register's version or one
+# symbol at offsets and of lengths the walk knows, overlapping or meeting, alike in every other respect, and alike in
+# lying within the private extents or not, so whatever is asked of the one is asked of both bytes alike
+fun joins(w: *Walk, g: *Held, h: *Held) bool {
+    if (!meets(g, h))       { ret false; }
+    if (w.private.len == 0) { ret true; }
+    val private: bool = is_private(w, g);
+    if (private != is_private(w, h)) { ret false; }
+    if (!private)                    { ret true; }
+    var u: Held = @g;
+    widen(?u, h);
+    ret is_private(w, ?u);
+}
+
+# whether `g` and `h` are placed off one register's version or one symbol at offsets and of lengths the walk knows,
+# overlap or meet, and are alike in every other respect, so one extent holds exactly the bytes of both
+fun meets(g: *Held, h: *Held) bool {
+    if (!located(g) || g.indexed || h.indexed || g.length == 0 || h.length == 0) { ret false; }
+    if (g.base != h.base || g.space != h.space || g.version != h.version)        { ret false; }
+    if (g.symbol != h.symbol || g.slot != h.slot || g.apart != h.apart)          { ret false; }
+    ret g.offset <= h.offset + h.length::i64 && h.offset <= g.offset + g.length::i64;
+}
+
+# `h` added to the extents of `v` whose bytes alone matter, joined into one it meets
+pub fun gather(v: *vector.Vector[Held], h: Held) err[A.Error] {
+    var i: usize = 0;
+    for (i < v.len) {
+        if (meets(?v.data[i], ?h)) {
+            widen(?v.data[i], ?h);
+            absorb(nil, v, i, false);
+            ret err[A.Error].ok{};
+        }
+        i = i + 1;
+    }
+    val res_pushed: res[usize, A.Error] = vector.push[Held](v, h);
+    if (sel res_pushed.err) { ret err[A.Error].err{res_pushed.err}; }
+    ret err[A.Error].ok{};
+}
+
+# `g` grown to hold every byte of `h` as well, the two overlapping or meeting
+fun widen(g: *Held, h: *Held) {
+    var start: i64 = g.offset;
+    var end:   i64 = g.offset + g.length::i64;
+    if (h.offset < start)               { start = h.offset; }
+    if (h.offset + h.length::i64 > end) { end = h.offset + h.length::i64; }
+    g.offset = start;
+    g.length = (end - start)::u64;
+}
+
+# every other extent of `v` that the one at `at` now overlaps or meets joined into it, as `joins` joins held extents
+# where `held`, else as `meets` does
+fun absorb(w: *Walk, v: *vector.Vector[Held], at: usize, held: bool) {
+    var into: usize = at;
+    var j:    usize = 0;
+    for (j < v.len) {
+        var one: bool = false;
+        if (j != into) {
+            if (held) { one = joins(w, ?v.data[into], ?v.data[j]); }
+            or        { one = meets(?v.data[into], ?v.data[j]); }
+        }
+        if (one) {
+            widen(?v.data[into], ?v.data[j]);
+            val last: usize = v.len - 1;
+            v.data[j] = v.data[last];
+            if (into == last) { into = j; }
+            vector.truncate[Held](v, last);
+            j = 0;
+        }
+        or { j = j + 1; }
+    }
+}
+
+# whether `held` and `at` may share a byte: only extents of one version of one register, or off one symbol, both of
+# known offset and length, are known apart, when they do not overlap, and extents off two symbols or a symbol and its
+# got slot always are, as are one off a symbol and one in the frame or stated to hold no global's bytes, and one off
+# the stack pointer's value on entry and one off the aligned origin, both of known offset and length, are where their
+# spans do not overlap
+pub fun may_alias(w: *Walk, held: *Held, at: *Held) bool {
+    if (symbolic(held) && (at.apart || in_frame(w, at)))   { ret false; }
+    if (symbolic(at) && (held.apart || in_frame(w, held))) { ret false; }
+    if (symbolic(held) && symbolic(at)) {
+        if (held.symbol != at.symbol || held.slot != at.slot)                 { ret false; }
+        if (held.indexed || at.indexed || held.length == 0 || at.length == 0) { ret true; }
+        ret held.offset < at.offset + at.length::i64 && at.offset < held.offset + held.length::i64;
+    }
+    if (held.version != at.version && in_frame(w, held) && in_frame(w, at)) {
+        # one off the value on entry and one off the aligned origin, apart where their spans are
+        if (held.indexed || at.indexed || held.length == 0 || at.length == 0) { ret true; }
+        val x: Span = span(w, held);
+        val y: Span = span(w, at);
+        ret x.low < y.high && y.low < x.high;
+    }
+    if (held.base != at.base || held.space != at.space || held.version != at.version || held.base == effect.NO_ROW) { ret true; }
+    if (held.indexed || at.indexed || held.length == 0 || at.length == 0)                                           { ret true; }
+    ret held.offset < at.offset + at.length::i64 && at.offset < held.offset + held.length::i64;
+}
+
+# whether every byte of `inner` is one of `outer`: both of one version of one register, or off one symbol, and of known
+# offset and length
+pub fun inside(inner: *Held, outer: *Held) bool {
+    if (inner.indexed || outer.indexed) { ret false; }
+    if (symbolic(inner) || symbolic(outer)) {
+        if (!symbolic(inner) || !symbolic(outer) || inner.symbol != outer.symbol || inner.slot != outer.slot) { ret false; }
+        if (inner.length == 0 || outer.length == 0)                                                           { ret false; }
+        ret inner.offset >= outer.offset && inner.offset + inner.length::i64 <= outer.offset + outer.length::i64;
+    }
+    if (inner.base != outer.base || inner.space != outer.space || inner.version != outer.version || inner.base == effect.NO_ROW) { ret false; }
+    if (inner.length == 0 || outer.length == 0)                                                                                  { ret false; }
+    ret inner.offset >= outer.offset && inner.offset + inner.length::i64 <= outer.offset + outer.length::i64;
+}
+
+# `h` known only to lie off its base's value, as a register deciding its offset leaves it, unless it is placed nowhere
+pub fun off_unknown(h: *Held) {
+    if (!located(h)) { ret; }
+    h.indexed = true;
+    h.offset  = 0;
+    h.length  = 0;
+}
+
+# the extents `p` knows public taken out where a secret stored at `at` may reach them, every one for an address the walk
+# does not place but a private one
+pub fun unpublish(w: *Walk, p: *Point, at: *Held) {
+    var kept: usize = 0;
+    var i:    usize = 0;
+    for (i < p.public.len) {
+        if ((located(at) && !may_alias(w, ?p.public.data[i], at)) || privately_apart(w, ?p.public.data[i], at)) {
+            p.public.data[kept] = p.public.data[i];
+            kept                = kept + 1;
+        }
+        i = i + 1;
+    }
+    vector.truncate[Held](?p.public, kept);
+}
+
+# `unpublish` of a callee's write at `at`, keeping the extents a typed frame extent holds, where no callee's write puts
+# a secret (`is_typed`)
+pub fun unpublish_untyped(w: *Walk, p: *Point, at: *Held) {
+    var kept: usize = 0;
+    var i:    usize = 0;
+    for (i < p.public.len) {
+        if (is_typed(w, p, ?p.public.data[i]) || (located(at) && !may_alias(w, ?p.public.data[i], at)) || privately_apart(w, ?p.public.data[i], at)) {
+            p.public.data[kept] = p.public.data[i];
+            kept                = kept + 1;
+        }
+        i = i + 1;
+    }
+    vector.truncate[Held](?p.public, kept);
+}
+
+# whether every byte of `at` is one of an extent a call model kept under `p`
+fun is_spared(p: *Point, at: *Held) bool {
+    var i: usize = 0;
+    for (i < p.spared.len) {
+        if (inside(at, ?p.spared.data[i])) { ret true; }
+        i = i + 1;
+    }
+    ret false;
+}
+
+# whether every byte of `at` is one of a private extent of `w`, so no access the walk does not place exactly in the
+# frame reaches it. the bytes may lie across several, as a load of a pair reads two adjacent save slots
+pub fun is_private(w: *Walk, at: *Held) bool {
+    ret covered(at, ?w.private);
+}
+
+# whether every byte of `at` is one of an extent of `of`, the bytes possibly across several
+pub fun covered(at: *Held, of: *vector.Vector[Held]) bool {
+    if (of.len == 0 || at.length == 0) { ret false; }
+    var from: i64   = at.offset;
+    val end:  i64   = at.offset + at.length::i64;
+    var i:    usize = 0;
+    for (i < of.len) {
+        val rest: Held  = Held{base: at.base, space: at.space, version: at.version, symbol: at.symbol, slot: at.slot, offset: from, length: (end - from)::u64, indexed: at.indexed, apart: at.apart};
+        val p:    *Held = ?of.data[i];
+        if (inside(?rest, p)) { ret true; }
+        var first: Held = rest;
+        first.length = 1;
+        if (inside(?first, p)) {
+            from = p.offset + p.length::i64;
+            i    = 0;
+        }
+        or { i = i + 1; }
+    }
+    ret false;
+}
+
+# whether the walk places `h` in the frame where it may reach `slot`: off the stack pointer's value on entry or the
+# aligned origin at an offset it knows, of a length it knows, of one it does not off the other origin than `slot`'s, or
+# of one it does not starting within `slot`
+fun framed(w: *Walk, h: *Held, slot: *Held) bool {
+    if (!in_frame(w, h) || h.indexed)               { ret false; }
+    if (h.length != 0 || h.version != slot.version) { ret true; }
+    var first: Held = @h;
+    first.length = 1;
+    ret inside(?first, slot);
+}
+
+# whether `x` and `y` are known apart by a private extent: one lies within one and the walk does not place the other
+# in the frame where it may reach it, so whatever else may alias the two may not
+pub fun privately_apart(w: *Walk, x: *Held, y: *Held) bool {
+    if (w.private.len == 0) { ret false; }
+    ret (is_private(w, x) && !framed(w, y, x)) || (is_private(w, y) && !framed(w, x, y));
+}
+
+# whether every byte of `at` is one of a typed frame extent of `w` that holds what its statement says under `p`: no
+# secret at an address the walk does not place is typed by no statement. a secret every statement types secret sits in
+# storage of a secret type, which no pointer to a typed extent's storage reaches, as `*T` never casts to `*^T`, a
+# trusted callee's own walk refused a secret stored through a pointer its type states public, and a callee it does not
+# trust follows the type system, so none reaches the extent
+pub fun is_typed(w: *Walk, p: *Point, at: *Held) bool {
+    if (w.typed.len == 0 || p.untyped) { ret false; }
+    ret covered(at, ?w.typed);
+}
+
+# whether held extent `held` holds none of the bytes of `at` by the typed frame extents: `at` lies within them and the
+# walk does not place `held` in the frame, so in machine code a secret every statement types secret was stored there,
+# or a trusted callee's write put it there, neither of which reaches a typed extent. one it places in the frame is the
+# walk's own and holds what it holds
+fun typed_apart(w: *Walk, p: *Point, held: *Held, at: *Held) bool {
+    ret !in_frame(w, held) && is_typed(w, p, at);
+}
+
+# whether held extent `h` is storage a statement types secret under `p`, in machine code: off a symbol within a global
+# a symbol seed states secret, or placed off a register's value and not in the frame. a store of the function's own put
+# a secret there only where its access was stated secret, and a trusted callee's or a seed's only where the declaration
+# types it so. what a callee it does not trust writes there is anywhere untyped where the walk cannot place it so
+# (`modeled`). any callee reaches such storage only through the types that state it, which sema holds a callee it does
+# not trust to (a secret type is never passed to one, and no function branches, indexes or divides on a secret), so a
+# secret there does not refuse its call, as one in storage of a secret type before the function began does not. in
+# the frame it is the bytes of a local whose type the producer states that no typed extent holds, as a spill or a slot
+# no seed states holds what no type states
+fun typed_held(w: *Walk, p: *Point, h: *Held) bool {
+    if (p.untyped || !located(h)) { ret false; }
+    if (symbolic(h))              { ret secret_global(w, h); }
+    if (!in_frame(w, h))          { ret true; }
+    if (!covered(h, ?w.laid))     { ret false; }
+    var i: usize = 0;
+    for (i < w.typed.len) {
+        if (may_alias(w, ?w.typed.data[i], h)) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# whether extent `at`, which a callee may read, holds a secret under `p` only in storage a statement types secret
+# (`typed_held`): in the frame, within locals whose type the producer states, and no byte of it a typed extent holds
+# holding one, as `at` may span a local's public and secret members
+pub fun typed_read(w: *Walk, p: *Point, at: *Held) bool {
+    if (!located(at) || !in_frame(w, at) || at.indexed) { ret typed_held(w, p, at); }
+    if (p.untyped || !covered(at, ?w.laid))             { ret false; }
+    var i: usize = 0;
+    for (i < w.typed.len) {
+        val t: *Held = ?w.typed.data[i];
+        if (may_alias(w, t, at)) {
+            var part: Held = @t;
+            if (at.offset > part.offset) {
+                part.length = (part.offset + part.length::i64 - at.offset)::u64;
+                part.offset = at.offset;
+            }
+            if (part.offset + part.length::i64 > at.offset + at.length::i64) { part.length = (at.offset + at.length::i64 - part.offset)::u64; }
+            if (secret_at(w, p, ?part))                                      { ret false; }
+        }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# `typed_held` of each part of held extent `h` under `p` a call may reach, where `h` spans several frame objects: every
+# byte of it kept, private, owned by the walk, or within a stated local and no typed extent
+pub fun typed_parts(w: *Walk, p: *Point, h: *Held) bool {
+    if (!located(h) || !in_frame(w, h) || h.indexed) { ret typed_held(w, p, h); }
+    var from: i64 = h.offset;
+    val end:  i64 = h.offset + h.length::i64;
+    for (from < end) {
+        var probe: Held = @h;
+        probe.offset = from;
+        probe.length = 1;
+        val opt_next: opt[i64] = part_end(w, p, ?probe, end);
+        if (sel opt_next.none) { ret false; }
+        from = opt_next.some;
+    }
+    ret true;
+}
+
+# where the part of `h` starting at the byte `at` ends, short of `end`, when an extent of the walk exempts it: one kept,
+# private or owned, or a stated local's whose bytes up to there `typed_held` holds
+fun part_end(w: *Walk, p: *Point, at: *Held, end: i64) opt[i64] {
+    val groups: [3]*vector.Vector[Held] = [3]*vector.Vector[Held]{?w.kept, ?w.private, ?w.owned};
+    var g:      usize                   = 0;
+    for (g < 3) {
+        val of: *vector.Vector[Held] = groups[g];
+        var i:  usize                = 0;
+        for (i < of.len) {
+            if (inside(at, ?of.data[i])) { ret opt[i64].some{of.data[i].offset + of.data[i].length::i64}; }
+            i = i + 1;
+        }
+        g = g + 1;
+    }
+    var i: usize = 0;
+    for (i < w.laid.len) {
+        if (inside(at, ?w.laid.data[i])) {
+            var part: Held = @at;
+            var stop: i64  = w.laid.data[i].offset + w.laid.data[i].length::i64;
+            if (stop > end) { stop = end; }
+            part.length = (stop - part.offset)::u64;
+            if (!typed_held(w, p, ?part)) { ret opt[i64].none{}; }
+            ret opt[i64].some{stop};
+        }
+        i = i + 1;
+    }
+    ret opt[i64].none{};
+}
+
+# whether memory under `p` may hold a secret a callee may read: at any address, or in a held extent that is neither
+# private nor storage a statement types secret, which a callee reaches only through its secret type (`typed_held`)
+pub fun memory_secret(w: *Walk, p: *Point) bool {
+    if (p.anywhere) { ret true; }
+    var i: usize = 0;
+    for (i < p.held.len) {
+        if (!is_private(w, ?p.held.data[i]) && !typed_held(w, p, ?p.held.data[i])) { ret true; }
+        i = i + 1;
+    }
+    ret false;
+}
+
+# the extents `p` knows public kept only where they are private, as a secret made possible at every address the walk
+# does not place in the frame leaves them
+pub fun keep_private(w: *Walk, p: *Point) {
+    var kept: usize = 0;
+    var i:    usize = 0;
+    for (i < p.public.len) {
+        if (is_private(w, ?p.public.data[i])) {
+            p.public.data[kept] = p.public.data[i];
+            kept                = kept + 1;
+        }
+        i = i + 1;
+    }
+    vector.truncate[Held](?p.public, kept);
+}
+
+# a secret made possible at any address in `p`, none spared, at one no statement types secret
+pub fun everywhere(p: *Point) {
+    p.anywhere = true;
+    p.untyped  = true;
+    vector.truncate[Held](?p.spared, 0);
+}
+
+# a secret made possible at any address in `p`, none spared, by a store a statement types secret or by a trusted
+# callee, whose own walk checked its stores so
+pub fun everywhere_typed(w: *Walk, p: *Point) {
+    p.anywhere = true;
+    vector.truncate[Held](?p.spared, 0);
+}
+
+# whether `h` is off the value of entry `k`, or of any entry for none
+fun off_entry(h: *Held, k: opt[u64]) bool {
+    if (h.base == effect.NO_ROW) { ret false; }
+    if (sel k.none)              { ret true; }
+    ret key(h.space, h.base) == k.some;
+}
+
+# the extents of `v` not off the value of entry `k`, whose order they keep
+# ---
+# ret: whether one was
+fun drop_off(v: *vector.Vector[Held], k: opt[u64]) bool {
+    var left: usize = 0;
+    var i:    usize = 0;
+    for (i < v.len) {
+        if (!off_entry(?v.data[i], k)) {
+            v.data[left] = v.data[i];
+            left         = left + 1;
+        }
+        i = i + 1;
+    }
+    val dropped: bool = left != v.len;
+    vector.truncate[Held](v, left);
+    ret dropped;
+}
+
+# entry `k` given a new value under `p`, or any entry for none, so nothing is known any longer off the one it held: what
+# was held off it is at an address the walk does not place, and what was kept or made public off it is known no longer
+pub fun rewritten(p: *Point, k: opt[u64]) {
+    val publics: bool = drop_off(?p.public, k);
+    val spared:  bool = drop_off(?p.spared, k);
+    if (drop_off(?p.held, k)) { everywhere(p); }
+}
+
+# the extents `spared` holds narrowed to the bytes `by` holds as well: each of either lying within one of the other,
+# so what both spare and no more
+# ---
+# ret: whether `spared` changed
+pub fun narrow(w: *Walk, spared: *vector.Vector[Held], by: *vector.Vector[Held]) res[bool, A.Error] {
+    var kept: vector.Vector[Held] = vector.init[Held](w.a);
+    var i:    usize               = 0;
+    for (i < spared.len) {
+        var k: usize = 0;
+        for (k < by.len) {
+            if (inside(?spared.data[i], ?by.data[k])) {
+                val res_pushed: res[usize, A.Error] = vector.push[Held](?kept, spared.data[i]);
+                if (sel res_pushed.err) {
+                    vector.dnit[Held](?kept);
+                    ret failed[bool](res_pushed.err);
+                }
+                k = by.len;
+            }
+            or { k = k + 1; }
+        }
+        i = i + 1;
+    }
+    i = 0;
+    for (i < by.len) {
+        var within: bool  = false;
+        var held:   bool  = false;
+        var k:      usize = 0;
+        for (k < spared.len) {
+            if (inside(?by.data[i], ?spared.data[k])) { within = true; }
+            k = k + 1;
+        }
+        k = 0;
+        for (k < kept.len) {
+            if (same(?by.data[i], ?kept.data[k])) { held = true; }
+            k = k + 1;
+        }
+        if (within && !held) {
+            val res_pushed: res[usize, A.Error] = vector.push[Held](?kept, by.data[i]);
+            if (sel res_pushed.err) {
+                vector.dnit[Held](?kept);
+                ret failed[bool](res_pushed.err);
+            }
+        }
+        i = i + 1;
+    }
+    var changed: bool = kept.len != spared.len;
+    i = 0;
+    for (i < kept.len && !changed) {
+        var k:     usize = 0;
+        var found: bool  = false;
+        for (k < spared.len) {
+            if (same(?kept.data[i], ?spared.data[k])) { found = true; }
+            k = k + 1;
+        }
+        if (!found) { changed = true; }
+        i = i + 1;
+    }
+    vector.dnit[Held](spared);
+    @spared = kept;
+    ret res[bool, A.Error].ok{changed};
+}
+
+# whether the bytes of `at` may hold a secret under `p`. a private extent holds none a secret at any address puts there,
+# an extent the walk does not place in the frame none a private one holds, a typed one none a secret every statement
+# types secret puts at an address the walk does not place in the frame (`typed_apart`), a global's bytes no seed states
+# secret none a secret every statement types secret puts anywhere (`public_global`), and data the program never writes
+# none but what a seed of its own symbol holds, a symbol's got slot, which the loader alone writes, among them
+pub fun secret_at(w: *Walk, p: *Point, at: *Held) bool {
+    if (made_public(p, at)) { ret false; }
+    if (symbolic(at) && (at.slot || constant_symbol(w, at.symbol))) {
+        var k: usize = 0;
+        for (k < p.held.len) {
+            if (symbolic(?p.held.data[k]) && may_alias(w, ?p.held.data[k], at)) { ret true; }
+            k = k + 1;
+        }
+        ret false;
+    }
+    val public: bool = public_global(w, at);
+    if (p.anywhere && !is_spared(p, at) && !is_private(w, at) && !is_typed(w, p, at) && !(public && !p.untyped)) { ret true; }
+    var i: usize = 0;
+    for (i < p.held.len) {
+        val h: *Held = ?p.held.data[i];
+        if (public && typed_held(w, p, h)) {
+            i = i + 1;
+            cnt;
+        }
+        if (may_alias(w, h, at) && !privately_apart(w, h, at) && !typed_apart(w, p, h, at)) { ret true; }
+        i = i + 1;
+    }
+    ret false;
+}
+
+# whether `at`, off a symbol's address, reaches no byte a symbol seed states secret, so it is storage of a public type:
+# a pointer stating its pointee secret never points there, as `*T` never casts to `*^T`, so no store a statement types
+# secret, and no secret a trusted callee's own walk let it store, reaches it. one of a length or an offset the walk
+# does not know reaches every byte of its symbol
+fun public_global(w: *Walk, at: *Held) bool {
+    if (!symbolic(at) || at.slot) { ret false; }
+    var i: u32 = 0;
+    for (i < w.secrets.len) {
+        val sd: Seed = w.secrets.at[i];
+        i = i + 1;
+        if (sel sd.symbol) {
+            val g: Global = sd.symbol;
+            if (g.symbol != at.symbol)                                                         { cnt; }
+            if (g.length == 0 || at.length == 0 || at.indexed)                                 { ret false; }
+            if (at.offset < g.offset + g.length::i64 && g.offset < at.offset + at.length::i64) { ret false; }
+        }
+    }
+    ret true;
+}
+
+# whether every byte of `at`, off a symbol, lies in a global a symbol seed states secret, one of no stated length
+# covering every byte off its symbol
+pub fun secret_global(w: *Walk, at: *Held) bool {
+    var i: u32 = 0;
+    for (i < w.secrets.len) {
+        val sd: Seed = w.secrets.at[i];
+        i = i + 1;
+        if (sel sd.symbol) {
+            val g: Global = sd.symbol;
+            if (g.symbol != at.symbol || at.slot)                                                                                 { cnt; }
+            if (g.length == 0)                                                                                                    { ret true; }
+            if (at.length != 0 && !at.indexed && at.offset >= g.offset && at.offset + at.length::i64 <= g.offset + g.length::i64) { ret true; }
+        }
+    }
+    ret false;
+}
+
+# whether every byte of `at` is of an extent `p` knows public, the bytes possibly across several, as a record's
+# members each stored on its own
+pub fun made_public(p: *Point, at: *Held) bool {
+    ret covered(at, ?p.public);
+}

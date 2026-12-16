@@ -1,0 +1,338 @@
+use masc.core.field;
+use masc.core.fill;
+use core_fixup: masc.core.fixup;
+use core_form:  masc.core.form;
+use masc.core.inst;
+use masc.core.operand;
+use masc.core.row;
+use masc.core.source;
+use core_syntax: masc.core.syntax;
+use masc.disasm.api.DIFFERENCE;
+use masc.disasm.api.HELD;
+use masc.disasm.api.MARKER;
+use masc.disasm.api.NO_BYTE;
+use masc.disasm.api.NO_WIDTH;
+use masc.disasm.api.UNPAIRED;
+use masc.disasm.api.UNTAKEN;
+use masc.disasm.fixups.binds;
+use masc.disasm.model.Aimed;
+use masc.disasm.model.Disasm;
+use masc.disasm.model.PER_LINE;
+use masc.disasm.model.RAW_BYTES;
+use masc.disasm.model.Site;
+use masc.disasm.object.aim;
+use masc.disasm.object.named;
+use masc.disasm.object.reloc_of;
+use masc.disasm.output.put;
+use masc.disasm.output.put_char;
+use masc.disasm.output.put_hex;
+use masc.disasm.output.put_symbol;
+use masc.disasm.output.put_unsigned;
+use masc.disasm.output.refusal;
+use masc.disasm.output.refused;
+use masc.disasm.output.writer;
+use masc.disasm.verify.encodes_as;
+use masc.disasm.verify.pair_unfolded;
+use masc.disasm.verify.put_aimed;
+use masc.disasm.verify.stated_datum;
+use masc.disasm.verify.unfolded;
+use masc.syntax.print;
+use mink.base.fail;
+use mink.base.table;
+use mink_object: mink.model.object;
+use mink_reloc:  mink.model.reloc;
+use std.collections.vector;
+use std.encoding.leb128;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+
+# the length of the leb128 at `at` of `data`, its last byte the first with no continuation bit, none when none ends it
+# by `limit` within a leb128's longest
+fun leb_length(data: *u8, at: u64, limit: u64) opt[u64] {
+    var n: u64 = 0;
+    for (at + n < limit && n < leb128.MAX_BYTES::u64) {
+        val b: u8 = data[(at + n)::usize];
+        n = n + 1;
+        if ((b & 0x80) == 0) { ret opt[u64].some{n}; }
+    }
+    ret opt[u64].none{};
+}
+
+# the relocated datum at the cursor, at `at` of the `len` bytes at `data`, written by `limit`, answering its width. a
+# pair of the set's that adds one label and subtracts another is a difference of them, which a leb128 pair writes over
+# the leb128 the layout measured, the linker setting it
+fun datum(d: *Disasm, section: u32, data: *u8, len: usize, at: u64, limit: u64) res[u64, fail.Fail] {
+    val site:      *Site                      = ?d.sites.data[d.ri];
+    val r:         *mink_object.Reloc         = reloc_of(d, site);
+    val res_aimed: res[opt[Aimed], fail.Fail] = aim(d, r, site);
+    if (sel res_aimed.err)     { ret res[u64, fail.Fail].err{res_aimed.err}; }
+    if (sel res_aimed.ok.none) { ret stated_datum(d, refused(MARKER, section, at)); }
+    if (sel r.minus.some)      { ret subtracted(d, section, data, at, limit, r, res_aimed.ok.some); }
+    var width:     u8                  = 0;
+    var basis:     core_fixup.Basis    = core_fixup.ABSOLUTE;
+    var opt_minus: opt[Aimed]          = opt[Aimed].none{};
+    var taken:     usize               = 1;
+    var how:       core_fixup.Encoding = core_fixup.FIXED;
+    var i:         u32                 = 0;
+    for (i < d.s.data.len && width == 0) {
+        val row_: *core_fixup.Datum = ?d.s.data.at[i];
+        if (binds(d, r.kind, row_.fixup)) {
+            width = row_.width;
+            basis = row_.basis;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    for (i < d.s.pairs.len && width == 0) {
+        val p: *core_fixup.Pair = ?d.s.pairs.at[i];
+        if (binds(d, r.kind, p.add)) {
+            if (d.ri + 1 >= d.sites.len) { ret stated_datum(d, refused(UNPAIRED, section, at)); }
+            val other: *Site              = ?d.sites.data[d.ri + 1];
+            val sub:   *mink_object.Reloc = reloc_of(d, other);
+            if (other.section != section || other.offset != at || !binds(d, sub.kind, p.sub) || sel sub.minus.some) { ret stated_datum(d, refused(UNPAIRED, section, at)); }
+            val res_aim: res[opt[Aimed], fail.Fail] = aim(d, sub, other);
+            if (sel res_aim.err)     { ret res[u64, fail.Fail].err{res_aim.err}; }
+            if (sel res_aim.ok.none) { ret stated_datum(d, refused(UNPAIRED, section, at)); }
+            val err_kept: err[fail.Fail] = pair_unfolded(d, site, r, sub);
+            if (sel err_kept.err) { ret stated_datum(d, err_kept.err); }
+            width     = p.width;
+            opt_minus = res_aim.ok;
+            taken     = 2;
+            how       = p.encoding;
+            if (how != core_fixup.FIXED) {
+                val opt_leb_length: opt[u64] = leb_length(data, at, limit);
+                if (sel opt_leb_length.none) { ret stated_datum(d, refused(UNTAKEN, section, at)); }
+                width = opt_leb_length.some::u8;
+            }
+        }
+        i = i + 1;
+    }
+    if (width == 0) { ret stated_datum(d, refused(UNTAKEN, section, at)); }
+    if (sel opt_minus.none) {
+        val err_kept: err[fail.Fail] = unfolded(d, site, r, nil, nil, at);
+        if (sel err_kept.err) { ret stated_datum(d, err_kept.err); }
+    }
+    if (at + width::u64 > limit) { ret stated_datum(d, refused(UNTAKEN, section, at)); }
+    var b: u64 = 0;
+    for (b < width::u64 && how == core_fixup.FIXED) {
+        if (data[(at + b)::usize] != 0) { ret stated_datum(d, refused(HELD, section, at)); }
+        b = b + 1;
+    }
+    var opt_directive: opt[str] = source.plain_width(?d.s.source.widths, width);
+    if (how == core_fixup.ULEB) { opt_directive = opt[str].some{".uleb128"}; }
+    if (how == core_fixup.SLEB) { opt_directive = opt[str].some{".sleb128"}; }
+    if (sel opt_directive.none) { ret res[u64, fail.Fail].err{refused(NO_WIDTH, section, at)}; }
+    put_char(d, '\t');
+    put(d, opt_directive.some);
+    put_char(d, ' ');
+    var plus: Aimed = res_aimed.ok.some;
+    if (sel opt_minus.some) { plus.addend = plus.addend - opt_minus.some.addend; }
+    put_aimed(d, plus);
+    if (sel opt_minus.some) {
+        put(d, " - ");
+        put_symbol(d, named(d::ptr, opt_minus.some.handle));
+    }
+    or (basis == core_fixup.RELATIVE) { put(d, " - ."); }
+    put_char(d, '\n');
+    d.ri = d.ri + taken;
+    ret res[u64, fail.Fail].ok{width::u64};
+}
+
+# the width of difference kind `k`, which subtracts a symbol of its own, 0 for another kind
+fun difference_width(k: *mink_reloc.Kind) u8 {
+    if (k == ?mink_reloc.DIFF8)  { ret 1; }
+    if (k == ?mink_reloc.DIFF16) { ret 2; }
+    if (k == ?mink_reloc.DIFF32) { ret 4; }
+    if (k == ?mink_reloc.DIFF64) { ret 8; }
+    ret 0;
+}
+
+# the datum at `at` of `data` of relocation `r`, which subtracts a symbol of its own from `plus`, as a mach-o subtractor
+# pair does, written by `limit` as the difference of the two, answering its width
+fun subtracted(d: *Disasm, section: u32, data: *u8, at: u64, limit: u64, r: *mink_object.Reloc, plus: Aimed) res[u64, fail.Fail] {
+    val site:  *Site = ?d.sites.data[d.ri];
+    val width: u8    = difference_width(r.kind);
+    if (width == 0 || at + width::u64 > limit) { ret res[u64, fail.Fail].err{refused(DIFFERENCE, section, at)}; }
+    var less: mink_object.Reloc = @r;
+    if (sel r.minus.some) { less.target = mink_object.Target.symbol{r.minus.some}; }
+    less.addend = 0;
+    less.minus  = opt[table.Id[mink_object.Symbol]].none{};
+    val res_aim: res[opt[Aimed], fail.Fail] = aim(d, ?less, site);
+    if (sel res_aim.err)     { ret res[u64, fail.Fail].err{res_aim.err}; }
+    if (sel res_aim.ok.none) { ret res[u64, fail.Fail].err{refused(DIFFERENCE, section, at)}; }
+    var b: u64 = 0;
+    for (b < width::u64) {
+        if (data[(at + b)::usize] != 0) { ret res[u64, fail.Fail].err{refused(DIFFERENCE, section, at)}; }
+        b = b + 1;
+    }
+    val opt_directive: opt[str] = source.plain_width(?d.s.source.widths, width);
+    if (sel opt_directive.none) { ret res[u64, fail.Fail].err{refused(NO_WIDTH, section, at)}; }
+    var to: Aimed = plus;
+    to.addend = to.addend - res_aim.ok.some.addend;
+    put_char(d, '\t');
+    put(d, opt_directive.some);
+    put_char(d, ' ');
+    put_aimed(d, to);
+    put(d, " - ");
+    put_symbol(d, named(d::ptr, res_aim.ok.some.handle));
+    put_char(d, '\n');
+    d.ri = d.ri + 1;
+    ret res[u64, fail.Fail].ok{width::u64};
+}
+
+# the bytes from `at` to `end` of `data` written as one-byte data
+fun raw(d: *Disasm, section: u32, data: *u8, at: u64, end: u64) err[fail.Fail] {
+    if (sel d.byte.none) { ret refusal(NO_BYTE, section, at); }
+    var i: u64 = at;
+    for (i < end) {
+        put_char(d, '\t');
+        put(d, d.byte.some);
+        put_char(d, ' ');
+        var n: usize = 0;
+        for (i < end && n < PER_LINE) {
+            if (n > 0) { put(d, ", "); }
+            put_hex(d, data[i::usize]);
+            i = i + 1;
+            n = n + 1;
+        }
+        put_char(d, '\n');
+    }
+    ret err[fail.Fail].ok{};
+}
+
+# the code from `at` to `end` of `data`, which no relocation lies in, written by the dialect's instruction directive in
+# its raw form of that length, as aarch64's `.inst 0x5e282a30`, so it reads back as an instruction and not as data,
+# which a format whose mapping symbols mark data in code would then mark. false, writing nothing, where the dialect has
+# no such form or the form does not encode back to the bytes
+pub fun instructed(d: *Disasm, data: *u8, at: u64, end: u64) bool {
+    val n: u64 = end - at;
+    if (n == 0 || n > RAW_BYTES) { ret false; }
+    val opt_dir: opt[*source.Directive] = source.raw_of(d.s.source.directives);
+    if (sel opt_dir.none) { ret false; }
+    val dir:   *source.Directive = opt_dir.some;
+    val insns: *source.Insns     = source.insns(d.s.source.directives);
+    if (insns.length == nil || insns.length(d.v, ?data[at::usize], n::usize) != n::usize) { ret false; }
+    val f: *source.Format = source.raw_form(insns, n::u8);
+    if (f == nil) { ret false; }
+    var word: u64 = 0;
+    var k:    u64 = n;
+    for (k > 0) {
+        k    = k - 1;
+        word = (word << 8) | data[(at + k)::usize]::u64;
+    }
+    var value: operand.Value = operand.Value.immediate{word:~i64};
+    var ins:   inst.Inst     = inst.Inst{row: f.row, values: ?value, count: 1, form: core_form.PREFERRED};
+    if (!encodes_as(d, ?ins, ?data[at::usize], n::usize, nil, 0)) { ret false; }
+    val start: usize = d.out.len;
+    put_char(d, '\t');
+    put(d, dir.name);
+    put_char(d, ' ');
+    var w:           core_syntax.Writer = writer(d);
+    val err_spelled: err[field.Refusal] = print.templated(?w, f.template, ?ins);
+    if (sel err_spelled.err) {
+        vector.truncate[u8](d.out, start);
+        ret false;
+    }
+    put_char(d, '\n');
+    ret true;
+}
+
+# the instruction decoded at `at` into the first step, which no statement reads back to and no relocation lies in,
+# written as one-byte data to `stop`, its decoded spelling after it as a comment where the dialect has one, so the
+# bytes read back alike and the text still says what they are
+pub fun undecoded(d: *Disasm, section: u32, data: *u8, at: u64, stop: u64) err[fail.Fail] {
+    if (!instructed(d, data, at, stop)) {
+        val err_wrote: err[fail.Fail] = raw(d, section, data, at, stop);
+        if (sel err_wrote.err) { ret err_wrote; }
+    }
+    if (d.s.source.comment == nil || d.s.source.comment[0] == 0) { ret err[fail.Fail].ok{}; }
+    val line: usize = d.out.len - 1;
+    vector.truncate[u8](d.out, line);
+    put_char(d, '\t');
+    put(d, d.s.source.comment);
+    put_char(d, ' ');
+    var w:           core_syntax.Writer = writer(d);
+    val err_spelled: err[field.Refusal] = print.instruction(?w, ?d.steps[0].ins);
+    if (sel err_spelled.err) { vector.truncate[u8](d.out, line); }
+    put_char(d, '\n');
+    ret err[fail.Fail].ok{};
+}
+
+# the offset of the relocation at the cursor in `section`, `none` when it has no more
+pub fun next_site(d: *Disasm, section: u32, none: u64) u64 {
+    if (d.ri < d.sites.len && d.sites.data[d.ri].section == section) { ret d.sites.data[d.ri].offset; }
+    ret none;
+}
+
+# data from `at` up to `end`, a datum at each relocation, which may run on to `limit`, answering how many bytes it took
+pub fun data_run(d: *Disasm, section: u32, data: *u8, len: usize, at: u64, end: u64, limit: u64) res[u64, fail.Fail] {
+    var i: u64 = at;
+    for (i < end) {
+        val next: u64 = next_site(d, section, limit);
+        if (next == i) {
+            val res_put: res[u64, fail.Fail] = datum(d, section, data, len, i, limit);
+            if (sel res_put.err) { ret res_put; }
+            i = i + res_put.ok;
+            cnt;
+        }
+        var stop: u64 = end;
+        if (next < stop) { stop = next; }
+        val err_wrote: err[fail.Fail] = raw(d, section, data, i, stop);
+        if (sel err_wrote.err) { ret res[u64, fail.Fail].err{err_wrote.err}; }
+        i = stop;
+    }
+    ret res[u64, fail.Fail].ok{i - at};
+}
+
+# the shortest fill pattern the selection admits, 0 for none
+fun shortest(d: *Disasm) u64 {
+    if (d.fills.len == 0) { ret 0; }
+    ret d.fills.data[d.fills.len - 1].len::u64;
+}
+
+# whether the `size` bytes at `at` of `data` are the code fill the builder pads with, in the set's order
+fun is_fill(d: *Disasm, data: *u8, at: u64, size: u64) bool {
+    var left: u64 = size;
+    var o:    u64 = at;
+    for (d.s.fill != nil && left > 0) {
+        val pattern: *fill.Pattern = fill.next(d.s.fill, d.v, left);
+        if (pattern == nil) { brk; }
+        var i: u32 = 0;
+        for (i < pattern.len) {
+            if (data[(o + i::u64)::usize] != pattern.bytes[i]) { ret false; }
+            i = i + 1;
+        }
+        o    = o + pattern.len::u64;
+        left = left - pattern.len::u64;
+    }
+    ret left == 0;
+}
+
+# the realigned padding the marker at the cursor states, as the alignment that writes it under the scope being tried,
+# answering its size, 0 when it is not that scope's fill
+pub fun realign(d: *Disasm, section: u32, data: *u8, at: u64, limit: u64) res[u64, fail.Fail] {
+    val r:     *mink_object.Reloc = reloc_of(d, ?d.sites.data[d.ri]);
+    val least: u64                = shortest(d);
+    if (r.addend <= 0 || least == 0) { ret res[u64, fail.Fail].ok{0}; }
+    val size:     u64 = r.addend:~u64;
+    val boundary: u64 = size + least;
+    if ((boundary & (boundary - 1)) != 0 || at + size > limit || !is_fill(d, data, at, size)) { ret res[u64, fail.Fail].ok{0}; }
+    put(d, "\t.balign ");
+    put_unsigned(d, boundary);
+    put_char(d, '\n');
+    d.ri = d.ri + 1;
+    ret res[u64, fail.Fail].ok{size};
+}
+
+# whether the relocation at the cursor is the set's realign marker at `at`
+pub fun realigns(d: *Disasm, section: u32, at: u64) bool {
+    if (d.s.realign == operand.NO_FIXUP || next_site(d, section, at + 1) != at) { ret false; }
+    val r: *mink_object.Reloc = reloc_of(d, ?d.sites.data[d.ri]);
+    ret sel r.target.none && binds(d, r.kind, d.s.realign);
+}

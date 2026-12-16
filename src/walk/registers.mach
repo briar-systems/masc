@@ -1,0 +1,515 @@
+use masc.codec;
+use masc.core.config;
+use masc.core.constraint;
+use masc.core.effect;
+use masc.core.field;
+use masc.core.footprint;
+use masc.core.operand;
+use masc.core.quantity;
+use masc.core.query;
+use masc.core.register;
+use masc.core.row;
+use masc.core.set;
+use masc.core.state;
+use masc.walk.api.Aligned;
+use masc.walk.api.Code;
+use masc.walk.api.Extent;
+use masc.walk.model.ALIGNED;
+use masc.walk.model.Bank;
+use masc.walk.model.Derived;
+use masc.walk.model.ENTRY;
+use masc.walk.model.Frame;
+use masc.walk.model.Held;
+use masc.walk.model.Lane;
+use masc.walk.model.MAX_BANKS;
+use masc.walk.model.Moved;
+use masc.walk.model.NO_BANK;
+use masc.walk.model.Point;
+use masc.walk.model.Walk;
+use masc.walk.points.bit_of;
+use masc.walk.points.failed;
+use masc.walk.points.is_local;
+use masc.walk.points.key;
+use masc.walk.points.set_bit;
+use masc.walk.storage.on_stack;
+use mink_arch: mink.catalog.arch;
+use A:         std.allocator;
+use std.collections.vector;
+use std.math.bits;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+
+# the row of register `reg` in the set's file, none for register.NONE or a register the file has no row of
+pub fun row_index(w: *Walk, reg: register.Id) opt[u32] {
+    if (reg == register.NONE) { ret opt[u32].none{}; }
+    ret register.index_of(w.file, reg);
+}
+
+# whether register `reg` may hold a secret under `p`: its row, or any member of a tuple
+pub fun tainted(w: *Walk, p: *Point, reg: register.Id) bool {
+    val opt_row_index: opt[u32] = row_index(w, reg);
+    if (sel opt_row_index.none) { ret false; }
+    ret secret_row(w, p, opt_row_index.some);
+}
+
+# whether row `at` may hold a secret under `p`: its own bit, or a tuple's members'
+pub fun secret_row(w: *Walk, p: *Point, at: u32) bool {
+    val r: *register.Register = ?w.file.registers[at];
+    if (!register.tuple(r)) { ret bit_of(p.taint.data, at); }
+    var k: u32 = 0;
+    for (k < r.members.len) {
+        if (bit_of(p.taint.data, r.members.at[k])) { ret true; }
+        k = k + 1;
+    }
+    ret false;
+}
+
+# whether row `at` holds storage the walk keeps secrecy of: neither reading zero nor a tuple, whose members hold its
+pub fun stored(w: *Walk, at: u32) bool {
+    val r: *register.Register = ?w.file.registers[at];
+    ret (r.flags & register.ZERO) == 0 && !register.tuple(r);
+}
+
+# the stack pointer's row: the register the canonical frame address of the first architecture of the code's set the
+# context enters is stated from, effect.NO_ROW when none has call frames
+pub fun stack_row(file: *register.File, code: *Code, ctx: *state.Context) u32 {
+    var i: u32 = 0;
+    for (i < code.set.arches.len) {
+        val a: *set.Arch = ?code.set.arches.at[i];
+        if (a.frame != nil && state.admits(ctx, a.enters)) {
+            if (file.register_count == 0) { ret effect.NO_ROW; }
+            val opt_row: opt[u32] = register.index_of(file, a.frame.cfa_register);
+            if (sel opt_row.some) { ret opt_row.some; }
+            ret effect.NO_ROW;
+        }
+        i = i + 1;
+    }
+    ret effect.NO_ROW;
+}
+
+# the architecture of the code's set the context enters, its first, nil for none
+pub fun arch_of(code: *Code, ctx: *state.Context) *mink_arch.Arch {
+    var i: u32 = 0;
+    for (i < code.set.arches.len) {
+        val a: *set.Arch = ?code.set.arches.at[i];
+        if (state.admits(ctx, a.enters)) { ret a.arch; }
+        i = i + 1;
+    }
+    ret nil;
+}
+
+# whether register row `row` holds storage of its own as wide as the stack pointer's, so the value it holds may be a
+# known offset from it
+pub fun wide(w: *Walk, row: u32) bool {
+    if (w.stack == effect.NO_ROW || row >= w.file.register_count) { ret false; }
+    val r:  *register.Register = ?w.file.registers[row];
+    val sp: *register.Register = ?w.file.registers[w.stack];
+    val rw: quantity.Scaled    = w.file.classes[r.class].width;
+    val sw: quantity.Scaled    = w.file.classes[sp.class].width;
+    ret stored(w, row) && rw.fixed == sw.fixed && rw.per == sw.per && rw.scale == sw.scale && r.count.fixed == 1 && r.count.per == 0;
+}
+
+# the extent of `length` bytes at `offset` off the value register row `row` holds under `p`: off the stack pointer's
+# value on entry when the walk knows the row's offset from it, else off that version of the row's value
+pub fun rebase(w: *Walk, p: *Point, row: u32, offset: i64, length: u64) Held {
+    val f: Frame = value_of(w, p, row);
+    if (f.known && !f.number) { ret Held{base: f.root, version: f.version, symbol: operand.NO_SYMBOL, slot: false, offset: f.offset + offset, length: length, indexed: false, apart: false}; }
+    ret Held{base: row, version: p.versions.data[row], symbol: operand.NO_SYMBOL, slot: false, offset: offset, length: length, indexed: false, apart: false};
+}
+
+# the value register row `row` holds under `p`: a register reading zero holds the number 0, and one the walk knows no
+# offset of is its own version's value at offset 0
+pub fun value_of(w: *Walk, p: *Point, row: u32) Frame {
+    if ((w.file.registers[row].flags & register.ZERO) != 0) { ret Frame{known: true, offset: 0, number: true, root: effect.NO_ROW, version: ENTRY}; }
+    val f: Frame = p.frames.data[row];
+    if (f.known) { ret f; }
+    ret Frame{known: true, offset: 0, number: false, root: row, version: p.versions.data[row]};
+}
+
+# the aligned origin `ins` leaves in the register relation `rel` writes, its bytes `b`, into `w.moved`: a bitwise and, as wide as the
+# stack pointer, of a register holding the stack pointer's value on entry plus the aligned origin's offset by minus its
+# alignment, an immediate or a register holding that number, which rounds that value down to a multiple of the
+# alignment. any other relation stating bytes moves no value
+pub fun realigned(w: *Walk, p: *Point, ins: *codec.Decoded, rel: *effect.Relation, b: effect.Bytes) err[A.Error] {
+    if (sel w.aligned.none) { ret err[A.Error].ok{}; }
+    val a: Aligned = w.aligned.some;
+    if (b.spread != effect.BIT_AND || b.when != field.NO_OPERAND || b.shift != field.NO_OPERAND) { ret err[A.Error].ok{}; }
+    val opt_to:   opt[u32] = relation_row(w, ins, rel);
+    val opt_from: opt[u32] = lane_source(w, ins, b.from);
+    if (sel opt_to.none)                                  { ret err[A.Error].ok{}; }
+    if (sel opt_from.none)                                { ret err[A.Error].ok{}; }
+    if (!wide(w, opt_to.some) || !wide(w, opt_from.some)) { ret err[A.Error].ok{}; }
+    val values: operand.Values = operand.Values{at: ins.inst.values, len: ins.inst.count};
+    var mask:   opt[i64]       = opt[i64].none{};
+    if (b.with == field.NO_OPERAND && b.count != field.NO_OPERAND) { mask = query.number_held(values, b.count); }
+    or (b.with != field.NO_OPERAND) {
+        val opt_other: opt[u32] = row_index(w, query.register_held(values, b.with));
+        if (sel opt_other.none)       { ret err[A.Error].ok{}; }
+        if (!wide(w, opt_other.some)) { ret err[A.Error].ok{}; }
+        val g: Frame = value_of(w, p, opt_other.some);
+        if (g.known && g.number) { mask = opt[i64].some{g.offset}; }
+    }
+    if (sel mask.none)                 { ret err[A.Error].ok{}; }
+    if (mask.some != 0 - a.align::i64) { ret err[A.Error].ok{}; }
+    val f: Frame = value_of(w, p, opt_from.some);
+    if (!on_stack(w, f) || f.offset != a.offset) { ret err[A.Error].ok{}; }
+    val res_pushed: res[usize, A.Error] = vector.push[Moved](?w.moved, Moved{row: opt_to.some, frame: Frame{known: true, offset: 0, number: false, root: w.stack, version: ALIGNED}});
+    if (sel res_pushed.err) { ret err[A.Error].err{res_pushed.err}; }
+    ret err[A.Error].ok{};
+}
+
+# the register a relation `rel` of `ins` writes into `w.derived` as public where it writes a constant independent of
+# what it reads because `from` and `with` name the same register, as `pxor x, x`, `sub r, r` or `pcmpeqd x, x`
+pub fun self_constant(w: *Walk, ins: *codec.Decoded, rel: *effect.Relation) res[bool, A.Error] {
+    val values: operand.Values          = operand.Values{at: ins.inst.values, len: ins.inst.count};
+    val opt_sc: opt[query.SelfConstant] = query.self_constant(rel, values);
+    if (sel opt_sc.none) { ret res[bool, A.Error].ok{false}; }
+    val sc:        query.SelfConstant = opt_sc.some;
+    val opt_to:    opt[u32]           = row_index(w, query.register_held(values, sc.to));
+    val opt_from:  opt[u32]           = row_index(w, query.register_held(values, sc.from));
+    val opt_other: opt[u32]           = row_index(w, query.register_held(values, sc.with));
+    if (sel opt_to.none)                 { ret res[bool, A.Error].ok{false}; }
+    if (sel opt_from.none)               { ret res[bool, A.Error].ok{false}; }
+    if (sel opt_other.none)              { ret res[bool, A.Error].ok{false}; }
+    if (opt_from.some != opt_other.some) { ret res[bool, A.Error].ok{false}; }
+    val err_derived: err[A.Error] = derive(w, opt_to.some, false);
+    if (sel err_derived.err) { ret res[bool, A.Error].err{err_derived.err}; }
+    ret res[bool, A.Error].ok{true};
+}
+
+# row `row` into `w.derived` as written from inputs of which any is secret when `secret` is, one a relation and the
+# stack's delta both write taking either's
+pub fun derive(w: *Walk, row: u32, secret: bool) err[A.Error] {
+    var k: usize = 0;
+    for (k < w.derived.len) {
+        if (w.derived.data[k].row == row) {
+            w.derived.data[k].secret = w.derived.data[k].secret || secret;
+            ret err[A.Error].ok{};
+        }
+        k = k + 1;
+    }
+    val res_pushed: res[usize, A.Error] = vector.push[Derived](?w.derived, Derived{row: row, secret: secret});
+    if (sel res_pushed.err) { ret err[A.Error].err{res_pushed.err}; }
+    ret err[A.Error].ok{};
+}
+
+# whether register row `row` the instruction walked writes takes secrecy of its own: its inputs' where `w.derived`
+# holds it, else `value`, whether anything the instruction reads is secret
+pub fun written_secret(w: *Walk, row: u32, value: bool) bool {
+    var k: usize = 0;
+    for (k < w.derived.len) {
+        if (w.derived.data[k].row == row) { ret w.derived.data[k].secret; }
+        k = k + 1;
+    }
+    ret value;
+}
+
+# the rows a register value of operand `op` covers marked in `into`, and whether any of them is secret under `p`. a
+# grouped value covers the registers its operand's groups do, an address register one
+fun mark_register(w: *Walk, p: *Point, ins: *codec.Decoded, op: u8, reg: register.Id, grouped: bool, cfg: config.Configured, into: *u64) bool {
+    val opt_row_index: opt[u32] = row_index(w, reg);
+    if (sel opt_row_index.none) { ret false; }
+    var count: u32 = 1;
+    if (grouped) {
+        val covers: query.Answer[u32] = footprint.covers(ins.inst.row, op, w.ctx, cfg);
+        if (sel covers.decided) {
+            if (covers.decided > 1) { count = covers.decided; }
+        }
+    }
+    var secret: bool = false;
+    var k:      u32  = 0;
+    for (k < count && opt_row_index.some + k < w.file.register_count) {
+        set_bit(into, opt_row_index.some + k, true);
+        if (secret_row(w, p, opt_row_index.some + k)) { secret = true; }
+        # a tuple's members are the operand's registers as much as the tuple is
+        val r: *register.Register = ?w.file.registers[opt_row_index.some + k];
+        var j: u32                = 0;
+        for (j < r.members.len) {
+            set_bit(into, r.members.at[j], true);
+            j = j + 1;
+        }
+        k = k + 1;
+    }
+    ret secret;
+}
+
+# whether a register value of operand `op` is secret under `p`, its rows marked in `into`: a register, every member of
+# a list, and a memory value's address registers, which are marked but are no data of the operand
+pub fun operand_secret(w: *Walk, p: *Point, ins: *codec.Decoded, op: u8, cfg: config.Configured, into: *u64) bool {
+    val v: operand.Value = ins.inst.values[op];
+    if (sel v.register) { ret mark_register(w, p, ins, op, v.register, true, cfg, into); }
+    if (sel v.list) {
+        var secret: bool = false;
+        var i:      u32  = 0;
+        for (i < v.list.len) {
+            val m: operand.Value = v.list.at[i];
+            if (sel m.register && mark_register(w, p, ins, op, m.register, false, cfg, into)) { secret = true; }
+            i = i + 1;
+        }
+        ret secret;
+    }
+    if (sel v.id) {
+        val opt_state: opt[register.Id] = constraint.state_of(w.file, ?ins.inst.row.operands.at[op], v.id);
+        if (sel opt_state.some) { ret mark_register(w, p, ins, op, opt_state.some, false, cfg, into); }
+        ret false;
+    }
+    # the address registers are named, and a secret in them is refused as an address, not as the operand's data
+    if (sel v.memory) {
+        mark_register(w, p, ins, op, v.memory.base, false, cfg, into);
+        mark_register(w, p, ins, op, v.memory.index, false, cfg, into);
+    }
+    ret false;
+}
+
+# whether some register of operand `op`'s value is secret under `p`, its address registers included
+pub fun names_secret(w: *Walk, p: *Point, ins: *codec.Decoded, op: u8) bool {
+    if (op == field.NO_OPERAND || op::u32 >= ins.inst.count) { ret false; }
+    val v: operand.Value = ins.inst.values[op];
+    if (sel v.register) { ret tainted(w, p, v.register); }
+    if (sel v.memory)   { ret tainted(w, p, v.memory.base) || tainted(w, p, v.memory.index); }
+    if (sel v.list) {
+        var i: u32 = 0;
+        for (i < v.list.len) {
+            val m: operand.Value = v.list.at[i];
+            if (sel m.register && tainted(w, p, m.register)) { ret true; }
+            i = i + 1;
+        }
+    }
+    ret false;
+}
+
+# whether the value the instruction pops at depth `pop` less one may hold a secret under `p`, which holds the
+# instruction's pops on top of its stack. none for 0, and the ordered read holds every depth to what the instruction pops
+pub fun popped_secret(p: *Point, pop: u8) bool {
+    if (pop == 0) { ret false; }
+    ret p.stack.data[p.stack.len - pop::usize];
+}
+
+# the bits of general register row `row`, the width its numbers are exact at, none for a row of any other kind or one
+# holding more than one value. a width scaled by a quantity the context fixes, as riscv's xlen, is that width
+pub fun number_bits(w: *Walk, row: u32) opt[u64] {
+    if (row >= w.file.register_count) { ret opt[u64].none{}; }
+    val r: *register.Register = ?w.file.registers[row];
+    val c: *register.Class    = ?w.file.classes[r.class];
+    if (c.kind != register.GENERAL || r.count.fixed != 1 || r.count.per != 0) { ret opt[u64].none{}; }
+    var bits: u64 = c.width.fixed::u64;
+    if (c.width.per != 0) {
+        if (w.ctx.view == nil) { ret opt[u64].none{}; }
+        val res_width: res[opt[u64], register.Absent] = register.width(w.ctx.view, register.id_of(r));
+        if (sel res_width.err)     { ret opt[u64].none{}; }
+        if (sel res_width.ok.none) { ret opt[u64].none{}; }
+        bits = res_width.ok.some;
+    }
+    if (bits == 0 || bits > 64) { ret opt[u64].none{}; }
+    ret opt[u64].some{bits};
+}
+
+# register row `row` and every row overlapping it made secret in `p`, but one reading zero
+pub fun taint_row(w: *Walk, p: *Point, row: u32) err[A.Error] {
+    if (bank_of(w, row) != NO_BANK) {
+        set_row(w, p, row, 0xFFFF_FFFF_FFFF_FFFF, true);
+        ret err[A.Error].ok{};
+    }
+    val res_span: res[register.Span, A.Error] = register.overlapping(?w.overlaps, row);
+    if (sel res_span.err) { ret err[A.Error].err{res_span.err}; }
+    var k: u32 = 0;
+    for (k < res_span.ok.count) {
+        val o: u32 = w.overlaps.rows.data[res_span.ok.first + k];
+        if (bank_of(w, o) != NO_BANK) { set_row(w, p, o, 0xFFFF_FFFF_FFFF_FFFF, true); }
+        or (stored(w, o))             { set_bit(p.taint.data, o, true); }
+        k = k + 1;
+    }
+    ret err[A.Error].ok{};
+}
+
+# the bits register row `at` covers where the walk may hold it per byte: a general register of storage of its own, at
+# one place, one piece of a whole number of bytes the context fixes at a fixed whole byte of its bank within its first
+# 64 bits, 0 for any other
+pub fun lane_bits(w: *Walk, at: u32) u64 {
+    val r: *register.Register = ?w.file.registers[at];
+    val c: *register.Class    = ?w.file.classes[r.class];
+    if (c.kind != register.GENERAL || !stored(w, at))                               { ret 0; }
+    if (r.offset.per != 0 || r.count.per != 0)                                      { ret 0; }
+    if (r.count.fixed != 1 || r.places.count.fixed != 1 || r.places.count.per != 0) { ret 0; }
+    # a width scaled by a quantity the context fixes, as riscv's xlen, is that width
+    var bits: u64 = c.width.fixed::u64;
+    if (c.width.per != 0) {
+        if (w.ctx.view == nil) { ret 0; }
+        val res_width: res[opt[u64], register.Absent] = register.width(w.ctx.view, register.id_of(r));
+        if (sel res_width.err)     { ret 0; }
+        if (sel res_width.ok.none) { ret 0; }
+        bits = res_width.ok.some;
+    }
+    val from: u64 = r.offset.fixed::u64;
+    if (bits == 0 || bits % 8 != 0 || from % 8 != 0 || from + bits > 64) { ret 0; }
+    ret bits;
+}
+
+# the banks of general registers the walk holds per byte into `w.banks`, each row's lane into `w.lanes`: a bank is the
+# rows sharing storage with one at its start that every one of them lies within, each a row `lane_bits` admits. a tuple
+# holding it, as x86's rdx:rax, holds no storage of its own and is no row of the bank
+pub fun index_banks(w: *Walk) err[A.Error] {
+    var i: u32 = 0;
+    for (i < w.file.register_count) {
+        val res_lane: res[usize, A.Error] = vector.push[Lane](?w.lanes, Lane{bank: NO_BANK, at: 0, width: 0});
+        if (sel res_lane.err) { ret err[A.Error].err{res_lane.err}; }
+        i = i + 1;
+    }
+    i = 0;
+    for (i < w.file.register_count && w.banks.len < MAX_BANKS) {
+        val bits: u64 = lane_bits(w, i);
+        if (bits != 0 && w.file.registers[i].offset.fixed == 0 && w.lanes.data[i].bank == NO_BANK) {
+            val res_span: res[register.Span, A.Error] = register.overlapping(?w.overlaps, i);
+            if (sel res_span.err) { ret err[A.Error].err{res_span.err}; }
+            var fits:  bool = true;
+            var k:     u32  = 0;
+            var count: u32  = 0;
+            for (k < res_span.ok.count) {
+                val o:  u32 = w.overlaps.rows.data[res_span.ok.first + k];
+                val ob: u64 = lane_bits(w, o);
+                if (!register.tuple(?w.file.registers[o])) {
+                    if (ob == 0 || w.file.registers[o].offset.fixed::u64 + ob > bits || w.lanes.data[o].bank != NO_BANK) { fits = false; }
+                    count = count + 1;
+                }
+                k = k + 1;
+            }
+            if (fits) {
+                val slot:     u32                 = w.banks.len::u32;
+                val res_bank: res[usize, A.Error] = vector.push[Bank](?w.banks, Bank{top: i, first: w.members.len::u32, count: count});
+                if (sel res_bank.err) { ret err[A.Error].err{res_bank.err}; }
+                k = 0;
+                for (k < res_span.ok.count) {
+                    val o: u32 = w.overlaps.rows.data[res_span.ok.first + k];
+                    if (!register.tuple(?w.file.registers[o])) {
+                        w.lanes.data[o] = Lane{bank: slot, at: (w.file.registers[o].offset.fixed / 8)::u8, width: (lane_bits(w, o) / 8)::u8};
+                        val res_member: res[usize, A.Error] = vector.push[u32](?w.members, o);
+                        if (sel res_member.err) { ret err[A.Error].err{res_member.err}; }
+                    }
+                    k = k + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    ret err[A.Error].ok{};
+}
+
+# the low `n` bits set, every bit for 64 or more
+pub fun low_bits(n: u64) u64 {
+    if (n >= 64) { ret 0xFFFF_FFFF_FFFF_FFFF; }
+    ret (1::u64 << n) - 1;
+}
+
+# the bank register row `row` is part of, NO_BANK for one the walk holds whole
+pub fun bank_of(w: *Walk, row: u32) u32 {
+    if (row >= w.lanes.len::u32) { ret NO_BANK; }
+    ret w.lanes.data[row].bank;
+}
+
+# the bytes of its bank register row `row` covers, which the walk holds per byte
+pub fun row_bytes(w: *Walk, row: u32) u64 {
+    val l: Lane = w.lanes.data[row];
+    ret low_bits(l.width::u64) << l.at::u64;
+}
+
+# the bytes of register row `row` that may hold a secret under `p`, bit k its k-th from its least significant: none
+# for an untainted row, every one of a tainted row the walk holds whole or none of whose bytes its bank holds secret
+pub fun secret_bytes(w: *Walk, p: *Point, row: u32) u64 {
+    if (!bit_of(p.taint.data, row)) { ret 0; }
+    val l: Lane = w.lanes.data[row];
+    if (l.bank == NO_BANK) { ret 0xFFFF_FFFF_FFFF_FFFF; }
+    val all: u64 = low_bits(l.width::u64);
+    val got: u64 = (p.bytes.data[l.bank]::u64 >> l.at::u64) & all;
+    if (got == 0) { ret all; }
+    ret got;
+}
+
+# the bytes of bank `slot` that may hold a secret under `p`, each row's as `secret_bytes` reads it
+pub fun bank_bytes(w: *Walk, p: *Point, slot: u32) u64 {
+    val b:   Bank = w.banks.data[slot];
+    var out: u64  = 0;
+    var k:   u32  = 0;
+    for (k < b.count) {
+        val o: u32 = w.members.data[(b.first + k)::usize];
+        out = out | (secret_bytes(w, p, o) << w.lanes.data[o].at::u64);
+        k   = k + 1;
+    }
+    ret out;
+}
+
+# bank `slot` holding a secret in `p` exactly in the bytes `mask` names, each of its rows tainted where one of its bytes is
+pub fun set_bank(w: *Walk, p: *Point, slot: u32, mask: u64) {
+    val b: Bank = w.banks.data[slot];
+    p.bytes.data[slot] = mask::u8;
+    var k: u32 = 0;
+    for (k < b.count) {
+        val o: u32 = w.members.data[(b.first + k)::usize];
+        set_bit(p.taint.data, o, (mask & row_bytes(w, o)) != 0);
+        k = k + 1;
+    }
+}
+
+# register row `row` holding a secret in `p` in the bytes `mask` names, bit k its k-th, the rest of it as `keep` says:
+# public where false, as it was where true, and the rest of its bank as it was. a row the walk holds whole is tainted
+# where any byte is, kept tainted where `keep` is and it was
+pub fun set_row(w: *Walk, p: *Point, row: u32, mask: u64, keep: bool) {
+    val slot: u32 = bank_of(w, row);
+    if (slot == NO_BANK) {
+        set_bit(p.taint.data, row, mask != 0 || (keep && bit_of(p.taint.data, row)));
+        ret;
+    }
+    val l:    Lane = w.lanes.data[row];
+    val all:  u64  = row_bytes(w, row);
+    var bank: u64  = bank_bytes(w, p, slot);
+    if (!keep) { bank = bank & ~all; }
+    set_bank(w, p, slot, bank | ((mask << l.at::u64) & all));
+}
+
+# the register row source `src` names under `ins`'s operand values, none where it names none or a register the walk
+# does not hold per byte
+pub fun lane_source(w: *Walk, ins: *codec.Decoded, src: effect.Source) opt[u32] {
+    val values: operand.Values = operand.Values{at: ins.inst.values, len: ins.inst.count};
+    var reg:    register.Id    = register.NONE;
+    if (sel src.operand) { reg = query.register_held(values, src.operand); }
+    or (sel src.row)     { ret opt[u32].some{src.row}; }
+    val opt_row_index: opt[u32] = row_index(w, reg);
+    ret opt_row_index;
+}
+
+# the register row relation `rel` of `ins` writes, none where it names none
+pub fun relation_row(w: *Walk, ins: *codec.Decoded, rel: *effect.Relation) opt[u32] {
+    val values: operand.Values = operand.Values{at: ins.inst.values, len: ins.inst.count};
+    if (sel rel.to.row)     { ret opt[u32].some{rel.to.row}; }
+    if (sel rel.to.operand) { ret row_index(w, query.register_held(values, rel.to.operand)); }
+    ret opt[u32].none{};
+}
+
+# whether extent `e` names no entry, or a function's own with neither a base nor a symbol
+pub fun entry_based(w: *Walk, e: *Extent) bool {
+    if (sel e.entry.none) { ret true; }
+    ret e.base == register.NONE && e.symbol == operand.NO_SYMBOL && is_local(w, key(e.entry.some.space, e.entry.some.index));
+}
+
+# whether rows `x` and `y` share storage
+pub fun shares(w: *Walk, x: u32, y: u32) res[bool, A.Error] {
+    val res_span: res[register.Span, A.Error] = register.overlapping(?w.overlaps, x);
+    if (sel res_span.err) { ret failed[bool](res_span.err); }
+    var k: u32 = 0;
+    for (k < res_span.ok.count) {
+        if (w.overlaps.rows.data[res_span.ok.first + k] == y) { ret res[bool, A.Error].ok{true}; }
+        k = k + 1;
+    }
+    ret res[bool, A.Error].ok{x == y};
+}
+
+# the row of register `reg`, effect.NO_ROW for none
+pub fun row_or_none(w: *Walk, reg: register.Id) u32 {
+    val opt_row: opt[u32] = row_index(w, reg);
+    if (sel opt_row.some) { ret opt_row.some; }
+    ret effect.NO_ROW;
+}

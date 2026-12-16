@@ -1,0 +1,407 @@
+use masc.core.config;
+use masc.core.fixup;
+use masc.walk.address.same_form;
+use masc.walk.api.UNBALANCED;
+use masc.walk.api.Verdict;
+use masc.walk.calls.unread;
+use masc.walk.memory.covered;
+use masc.walk.memory.gather;
+use masc.walk.memory.holds;
+use masc.walk.memory.narrow;
+use masc.walk.memory.off_unknown;
+use masc.walk.model.ALIGNED;
+use masc.walk.model.ENTRY;
+use masc.walk.model.Formed;
+use masc.walk.model.Frame;
+use masc.walk.model.Held;
+use masc.walk.model.MAX_BANKS;
+use masc.walk.model.NO_OFFSET;
+use masc.walk.model.NO_POINT;
+use masc.walk.model.Point;
+use masc.walk.model.Pointed;
+use masc.walk.model.Slotted;
+use masc.walk.model.THROUGH;
+use masc.walk.model.UNFORMED;
+use masc.walk.model.UNKNOWN;
+use masc.walk.model.Walk;
+use masc.walk.pointers.rebind;
+use masc.walk.pointers.stated_of;
+use masc.walk.points.copy;
+use masc.walk.points.entry_secret;
+use masc.walk.points.failed;
+use masc.walk.points.point_dnit;
+use masc.walk.points.refill;
+use masc.walk.points.same;
+use masc.walk.points.set_entry;
+use masc.walk.registers.bank_bytes;
+use masc.walk.registers.set_bank;
+use A: std.allocator;
+use std.collections.vector;
+use std.math.bits;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+
+# the entries of `from` merged into `into`'s, so the entries either may hold a secret in may in the join
+# ---
+# ret: whether `into`'s changed
+fun merge_entries(w: *Walk, into: *Point, from: *Point) res[bool, A.Error] {
+    var changed: bool  = false;
+    var i:       usize = 0;
+    if (!from.except) {
+        # what from holds secret is secret in the join: added to into's secrets, or taken from what into knows public
+        for (i < from.entries.len) {
+            val k:      u64  = from.entries.data[i];
+            val before: bool = entry_secret(into, k);
+            if (!before) {
+                val err_set: err[A.Error] = set_entry(into, k, true);
+                if (sel err_set.err) { ret failed[bool](err_set.err); }
+                changed = true;
+            }
+            i = i + 1;
+        }
+        ret res[bool, A.Error].ok{changed};
+    }
+    # from holds every entry secret but those it knows public, so the join knows public only what both do
+    var kept: vector.Vector[u64] = vector.init[u64](w.a);
+    for (i < from.entries.len) {
+        val k: u64 = from.entries.data[i];
+        if (!entry_secret(into, k)) {
+            val res_pushed: res[usize, A.Error] = vector.push[u64](?kept, k);
+            if (sel res_pushed.err) {
+                vector.dnit[u64](?kept);
+                ret failed[bool](res_pushed.err);
+            }
+        }
+        i = i + 1;
+    }
+    changed = !into.except || kept.len != into.entries.len;
+    vector.dnit[u64](?into.entries);
+    into.entries = kept;
+    into.except  = true;
+    ret res[bool, A.Error].ok{changed};
+}
+
+# the frame bytes written on both paths into `into.written`: each byte both lists cover, whether it changed
+fun written_both(w: *Walk, into: *Point, from: *Point) res[bool, A.Error] {
+    var both: vector.Vector[Held] = vector.init[Held](w.a);
+    fin { vector.dnit[Held](?both); }
+    var i: usize = 0;
+    for (i < into.written.len) {
+        val x: Held  = into.written.data[i];
+        var k: usize = 0;
+        for (k < from.written.len) {
+            val y:     Held = from.written.data[k];
+            var start: i64  = x.offset;
+            var end:   i64  = x.offset + x.length::i64;
+            if (y.offset > start)               { start = y.offset; }
+            if (y.offset + y.length::i64 < end) { end = y.offset + y.length::i64; }
+            if (end > start) {
+                var piece: Held = x;
+                piece.offset = start;
+                piece.length = (end - start)::u64;
+                val err_both: err[A.Error] = gather(?both, piece);
+                if (sel err_both.err) { ret failed[bool](err_both.err); }
+            }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    var same_all: bool = both.len == into.written.len;
+    i = 0;
+    for (same_all && i < both.len) {
+        if (!covered(?into.written.data[i], ?both)) { same_all = false; }
+        i = i + 1;
+    }
+    if (same_all) { ret res[bool, A.Error].ok{false}; }
+    val err_refilled: err[A.Error] = refill[Held](?into.written, ?both);
+    if (sel err_refilled.err) { ret failed[bool](err_refilled.err); }
+    ret res[bool, A.Error].ok{true};
+}
+
+# `from`, reaching the point at `to` from the instruction at `pred`, merged into it: `to`'s join is the version of a
+# register the two disagree on, a register's offset the two disagree on is known no longer, and an extent `from` holds
+# off a version the code back to `to` makes again is held known only to lie off that version's value (`renewed`)
+# ---
+# ret: whether the point at `to` changed, none when the two hold operand stacks of different heights
+fun merge(w: *Walk, into: *Point, from: *Point, pred: usize, to: usize) res[opt[bool], A.Error] {
+    if (into.stack.len != from.stack.len) { ret res[opt[bool], A.Error].ok{opt[bool].none{}}; }
+    # a byte may hold a secret in the join where it may on either path, each path's bytes read through its own bits
+    var both_bytes: [MAX_BANKS]u8;
+    var changed:    bool  = false;
+    var i:          usize = 0;
+    for (i < w.banks.len) {
+        both_bytes[i] = (bank_bytes(w, into, i::u32) | bank_bytes(w, from, i::u32))::u8;
+        if (both_bytes[i] != into.bytes.data[i]) { changed = true; }
+        i = i + 1;
+    }
+    i = 0;
+    for (i < w.words) {
+        val both: u64 = into.taint.data[i] | from.taint.data[i];
+        if (both != into.taint.data[i]) { changed = true; }
+        into.taint.data[i] = both;
+        i                  = i + 1;
+    }
+    i = 0;
+    for (i < w.banks.len) {
+        set_bank(w, into, i::u32, both_bytes[i]::u64);
+        i = i + 1;
+    }
+    val joined: u64 = to::u64 * 2 + 2;
+    i = 0;
+    for (i < into.versions.len) {
+        if (into.versions.data[i] != from.versions.data[i] && into.versions.data[i] != joined) {
+            into.versions.data[i] = joined;
+            changed               = true;
+        }
+        val f:     *Frame = ?into.frames.data[i];
+        val other: Frame  = from.frames.data[i];
+        if (f.known && (!other.known || other.offset != f.offset || other.number != f.number || other.root != f.root || other.version != f.version)) {
+            @f      = UNKNOWN;
+            changed = true;
+        }
+        val fo: *Formed = ?into.formed.data[i];
+        if (fo.piece != fixup.NO_PIECE && !same_form(fo, ?from.formed.data[i])) {
+            @fo     = UNFORMED;
+            changed = true;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    for (i < from.held.len) {
+        var h: Held = from.held.data[i];
+        if (renewed(h.version, pred, to)) { off_unknown(?h); }
+        val res_held: res[bool, A.Error] = holds(w, into, h);
+        if (sel res_held.err) { ret failed[opt[bool]](res_held.err); }
+        if (res_held.ok)      { changed = true; }
+        i = i + 1;
+    }
+    # a byte is known public in the join only when it is on both paths: an extent of either whose every byte the other
+    # knows public, however the two paths' stores cut the bytes, as a frame byte nothing public covers reads as unwritten
+    var publics: vector.Vector[Held] = vector.init[Held](w.a);
+    fin { vector.dnit[Held](?publics); }
+    val err_both: err[A.Error] = refill[Held](?publics, ?into.public);
+    if (sel err_both.err) { ret failed[opt[bool]](err_both.err); }
+    var kept: usize = 0;
+    i = 0;
+    for (i < into.public.len) {
+        if (covered(?into.public.data[i], ?from.public)) {
+            into.public.data[kept] = into.public.data[i];
+            kept                   = kept + 1;
+        }
+        i = i + 1;
+    }
+    if (kept != into.public.len) {
+        vector.truncate[Held](?into.public, kept);
+        changed = true;
+    }
+    i = 0;
+    for (i < from.public.len) {
+        val h: *Held = ?from.public.data[i];
+        if (covered(h, ?publics) && !covered(h, ?into.public)) {
+            val res_public: res[usize, A.Error] = vector.push[Held](?into.public, @h);
+            if (sel res_public.err) { ret failed[opt[bool]](res_public.err); }
+            changed = true;
+        }
+        i = i + 1;
+    }
+    if (from.anywhere && !into.anywhere) {
+        into.anywhere = true;
+        changed       = true;
+        i             = 0;
+        for (i < from.spared.len) {
+            val res_pushed: res[usize, A.Error] = vector.push[Held](?into.spared, from.spared.data[i]);
+            if (sel res_pushed.err) { ret failed[opt[bool]](res_pushed.err); }
+            i = i + 1;
+        }
+    }
+    or (from.anywhere) {
+        val res_narrowed: res[bool, A.Error] = narrow(w, ?into.spared, ?from.spared);
+        if (sel res_narrowed.err) { ret failed[opt[bool]](res_narrowed.err); }
+        if (res_narrowed.ok)      { changed = true; }
+    }
+    if (from.untyped && !into.untyped) {
+        into.untyped = true;
+        changed      = true;
+    }
+    val res_written: res[bool, A.Error] = written_both(w, into, from);
+    if (sel res_written.err) { ret failed[opt[bool]](res_written.err); }
+    if (res_written.ok)      { changed = true; }
+    # a pointer statement holds in the join only where it holds on both paths, and a slot rewritten on either may be
+    var stated: usize = 0;
+    i = 0;
+    for (i < into.pointed.len) {
+        val x: Pointed = into.pointed.data[i];
+        if (stated_of(from, ?x)) {
+            into.pointed.data[stated] = x;
+            stated                    = stated + 1;
+        }
+        i = i + 1;
+    }
+    if (stated != into.pointed.len) {
+        vector.truncate[Pointed](?into.pointed, stated);
+        changed = true;
+    }
+    i = 0;
+    for (i < from.rebound.len) {
+        val res_rebound: res[bool, A.Error] = rebind(into, from.rebound.data[i]);
+        if (sel res_rebound.err) { ret failed[opt[bool]](res_rebound.err); }
+        if (res_rebound.ok)      { changed = true; }
+        i = i + 1;
+    }
+    if (from.unbound && !into.unbound) {
+        into.unbound = true;
+        changed      = true;
+    }
+    # a slot carries a value in the join only where it carries that value on both paths
+    var carried: usize = 0;
+    i = 0;
+    for (i < into.slotted.len) {
+        if (slotted_in(from, ?into.slotted.data[i])) {
+            into.slotted.data[carried] = into.slotted.data[i];
+            carried                    = carried + 1;
+        }
+        i = i + 1;
+    }
+    if (carried != into.slotted.len) {
+        vector.truncate[Slotted](?into.slotted, carried);
+        changed = true;
+    }
+    i = 0;
+    for (i < into.stack.len) {
+        if (from.stack.data[i] && !into.stack.data[i]) {
+            into.stack.data[i] = true;
+            changed            = true;
+        }
+        i = i + 1;
+    }
+    val res_entries: res[bool, A.Error] = merge_entries(w, into, from);
+    if (sel res_entries.err) { ret failed[opt[bool]](res_entries.err); }
+    if (res_entries.ok)      { changed = true; }
+    var keep: bool = true;
+    if (sel into.config.some) {
+        keep = false;
+        if (sel from.config.some) { keep = from.config.some.bits == into.config.some.bits; }
+    }
+    if (!keep) {
+        into.config = opt[config.State].none{};
+        changed     = true;
+    }
+    ret res[opt[bool], A.Error].ok{opt[bool].some{changed}};
+}
+
+# whether `p` carries the value of `x` in the slot of `x`
+fun slotted_in(p: *Point, x: *Slotted) bool {
+    var i: usize = 0;
+    for (i < p.slotted.len) {
+        val y: *Slotted = ?p.slotted.data[i];
+        if (same(?y.at, ?x.at) && same_frame(y.frame, x.frame)) { ret true; }
+        i = i + 1;
+    }
+    ret false;
+}
+
+fun same_frame(x: Frame, y: Frame) bool {
+    ret x.known == y.known && x.offset == y.offset && x.number == y.number && x.root == y.root && x.version == y.version;
+}
+
+# whether an extent held off a register's value of `version`, carried from the instruction at `from` into the one at
+# `to`, may be of a value the walk will name by the same version again: the edge goes back, `to` at or before `from`,
+# so the code between may run again, and the version is one an instruction or a join from `to` through `from` makes
+# (`apply`, `merge`), which each pass makes anew though the register holds another value then. the entry's version
+# never is, nor is any on an edge that goes forward, and every path that runs an instruction again goes back across
+# it, so such an extent is known only to lie off a value of that version once it has crossed the edge
+fun renewed(version: u64, from: usize, to: usize) bool {
+    if (version == ENTRY || version == ALIGNED || from == NO_OFFSET || to > from) { ret false; }
+    var made: u64 = (version - 1) / 2;
+    if ((version & 1) == 0) { made = (version - 2) / 2; }
+    ret made >= to::u64 && made <= from::u64;
+}
+
+# the state `p` reaching the instruction at `to` from the one at `from`, NO_OFFSET for the entry: its point made or
+# merged into, and `to` queued when it changed. an instruction a run fell into gets a point of its own, and the run is
+# walked again to bring what falls into it there. an extent held off a version the code back to `to` makes again is
+# carried known only to lie off that version's value (`renewed`)
+# ---
+# ret: false when the point at `to` holds an operand stack of another height than `p`
+pub fun reach(w: *Walk, p: *Point, from: usize, to: usize) res[bool, A.Error] {
+    val at: u32 = w.points.data[to];
+    if (at == NO_POINT || at == THROUGH) {
+        val res_made: res[Point, A.Error] = copy(w, p);
+        if (sel res_made.err) { ret failed[bool](res_made.err); }
+        var made: Point = res_made.ok;
+        var k:    usize = 0;
+        for (k < made.held.len) {
+            if (renewed(made.held.data[k].version, from, to)) { off_unknown(?made.held.data[k]); }
+            k = k + 1;
+        }
+        val res_kept: res[usize, A.Error] = vector.push[Point](?w.states, made);
+        if (sel res_kept.err) {
+            point_dnit(?made);
+            ret failed[bool](res_kept.err);
+        }
+        w.points.data[to] = (w.states.len - 1)::u32;
+        if (at == THROUGH) { queue(w, w.heads.data[to]::usize); }
+    }
+    or {
+        val res_merged: res[opt[bool], A.Error] = merge(w, ?w.states.data[at], p, from, to);
+        if (sel res_merged.err)     { ret failed[bool](res_merged.err); }
+        if (sel res_merged.ok.none) { ret res[bool, A.Error].ok{false}; }
+        if (!res_merged.ok.some)    { ret res[bool, A.Error].ok{true}; }
+    }
+    queue(w, to);
+    ret res[bool, A.Error].ok{true};
+}
+
+# the instruction at `to` queued to be walked
+fun queue(w: *Walk, to: usize) {
+    w.queued.data[to / 64] = w.queued.data[to / 64] | (1::u64 << (to % 64)::u64);
+    if (to < w.low) { w.low = to; }
+}
+
+# the lowest instruction start queued, taken off the queue, none when none is
+pub fun dequeue(w: *Walk) opt[usize] {
+    var k: usize = w.low / 64;
+    for (k < w.queued.len) {
+        val word: u64 = w.queued.data[k];
+        if (word != 0) {
+            val at: usize = k * 64 + bits.ctz(word)::usize;
+            w.queued.data[k] = word & (word - 1);
+            w.low            = at;
+            ret opt[usize].some{at};
+        }
+        k = k + 1;
+    }
+    w.low = w.code.len;
+    ret opt[usize].none{};
+}
+
+# `p`, the state the instruction at `at` leaves, falling into the next at `to`: merged into its point where it has
+# one, else carried into it in place as the next of the run, the run reached again where another instruction fell
+# into it before
+pub fun falls_into(w: *Walk, p: *Point, at: usize, to: usize) res[opt[Verdict], A.Error] {
+    val there: u32 = w.points.data[to];
+    if (there != NO_POINT && (there != THROUGH || w.fell.data[to] != at)) { ret goes(w, p, at, to); }
+    w.points.data[to] = THROUGH;
+    w.heads.data[to]  = w.heads.data[at];
+    w.fell.data[to]   = at;
+    w.next            = to;
+    ret res[opt[Verdict], A.Error].ok{opt[Verdict].none{}};
+}
+
+# the walk answered unread at `at` for an operand stack that does not balance (`UNBALANCED`)
+pub fun stays(at: usize) res[opt[Verdict], A.Error] {
+    ret res[opt[Verdict], A.Error].ok{unread(UNBALANCED, at)};
+}
+
+# `p` reaching `to` from the instruction at `at`, unread when control joins there at another height of the stack
+pub fun goes(w: *Walk, p: *Point, at: usize, to: usize) res[opt[Verdict], A.Error] {
+    val res_reached: res[bool, A.Error] = reach(w, p, at, to);
+    if (sel res_reached.err) { ret failed[opt[Verdict]](res_reached.err); }
+    if (!res_reached.ok)     { ret stays(at); }
+    ret res[opt[Verdict], A.Error].ok{opt[Verdict].none{}};
+}

@@ -1,0 +1,152 @@
+use masc.core.field;
+use masc.core.inst;
+use masc.core.mode;
+use masc.core.operand;
+use masc.core.relax;
+use masc.core.row;
+use masc.core.source;
+use core_syntax: masc.core.syntax;
+use masc.disasm.decode.decode_step;
+use masc.disasm.decode.sites_before;
+use masc.disasm.frames.put_line;
+use masc.disasm.model.Disasm;
+use masc.disasm.model.Step;
+use masc.disasm.output.put_char;
+use masc.disasm.output.writer;
+use masc.disasm.verify.matches;
+use masc.disasm.verify.note;
+use masc.disasm.verify.put_stated;
+use masc.disasm.verify.reparse;
+use masc.disasm.verify.take;
+use masc.syntax.print;
+use seq: masc.syntax.sequence;
+use mink.base.fail;
+use std.collections.vector;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+
+# the label a sequence the parser read binds of its own, core_syntax.OWN, in the steps of `ex`, named `here`
+fun owned(ex: *relax.Expansion, here: u32) {
+    var i: u32 = 0;
+    for (i < ex.count) {
+        var k: u32 = 0;
+        for (k < ex.steps[i].row.operands.len) {
+            val v: *operand.Value = ?ex.steps[i].values[k];
+            if (sel v.symbol) {
+                if (v.symbol.id == core_syntax.OWN) { v.symbol.id = here; }
+            }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+}
+
+# the directive of the dialect that sets a mode to a value other than the one `modes` hold it at, the `n`-th such, none
+# past the last
+fun mode_change(d: *Disasm, modes: *mode.State, n: u32) opt[*source.Directive] {
+    val ds:   source.Directives = d.s.source.directives;
+    var seen: u32               = 0;
+    var i:    u32               = 0;
+    for (i < ds.len) {
+        val e: source.Edit = ds.at[i].edit;
+        if (sel e.mode) {
+            var one: mode.Settings = mode.Settings{at: ?e.mode, len: 1};
+            if (!mode.holds(modes, one)) {
+                if (seen == n) { ret opt[*source.Directive].some{?ds.at[i]}; }
+                seen = seen + 1;
+            }
+        }
+        i = i + 1;
+    }
+    ret opt[*source.Directive].none{};
+}
+
+# the sequence at `at` that binds the label `d.here` at its first instruction itself, as `lla a0, x` binds the label
+# its `%pcrel_lo` names, written by the first spelling of the syntax that reads back to its bytes and relocations under
+# the modes in force or, after the dialect's directive that sets it, under another value of one mode, as `la` loads
+# from the global offset table under pic. answering how many bytes it takes, 0 when none reads back
+pub fun pair(d: *Disasm, section: u32, data: *u8, len: usize, at: u64, limit: u64) res[u64, fail.Fail] {
+    if (!decode_step(d, 0, data, len, at, limit)) { ret res[u64, fail.Fail].ok{0}; }
+    val start: usize      = d.out.len;
+    val first: *row.Row   = d.steps[0].ins.row;
+    var q_at:  u32        = seq.first_of(d.syntax, d.s.codec.rows, first);
+    val saved: mode.State = d.modes;
+    for (q_at < d.syntax.sequences.len && d.syntax.sequences.at[q_at].steps.at[0].row == first) {
+        val q: *core_syntax.Sequence = ?d.syntax.sequences.at[q_at];
+        q_at = q_at + 1;
+        val n: u32 = q.steps.len;
+        if (n < 2 || n > relax.MAX_STEPS) { cnt; }
+        var k:  u32  = 1;
+        var ok: bool = true;
+        for (k < n && ok) {
+            val prior: *Step = ?d.steps[k - 1];
+            ok = decode_step(d, k, data, len, prior.at + prior.len::u64, limit);
+            k  = k + 1;
+        }
+        if (!ok) { cnt; }
+        val last: *Step = ?d.steps[n - 1];
+        val stop: u64   = last.at + last.len::u64;
+        val end:  usize = sites_before(d, section, stop);
+        d.names = 0;
+        if (!note(d, d.here)) { cnt; }
+        k = 0;
+        for (k < n && ok) {
+            val res_given: res[bool, fail.Fail] = take(d, ?d.steps[k], d.ri, end);
+            if (sel res_given.err) { ret res[u64, fail.Fail].err{res_given.err}; }
+            ok = res_given.ok;
+            k  = k + 1;
+        }
+        if (!ok) { cnt; }
+        var steps: [relax.MAX_STEPS]inst.Inst;
+        k = 0;
+        for (k < n) {
+            steps[k] = d.steps[k].ins;
+            k        = k + 1;
+        }
+        # the modes in force, then each value of a mode the dialect sets another than it holds
+        var tried: u32 = 0;
+        for {
+            vector.truncate[u8](d.out, start);
+            d.modes = saved;
+            if (tried > 0) {
+                val opt_dir: opt[*source.Directive] = mode_change(d, ?saved, tried - 1);
+                if (sel opt_dir.none) { brk; }
+                val e:     source.Edit = opt_dir.some.edit;
+                var moved: bool        = false;
+                if (sel e.mode) { moved = mode.change(?d.modes, e.mode); }
+                if (!moved)     { brk; }
+                put_line(d, opt_dir.some);
+            }
+            tried = tried + 1;
+            put_char(d, '\t');
+            val text:         usize                    = d.out.len;
+            var w:            core_syntax.Writer       = writer(d);
+            val res_sequence: res[bool, field.Refusal] = print.sequence(?w, ?steps[0], n, d.here);
+            var spelled:      bool                     = false;
+            if (sel res_sequence.ok) { spelled = res_sequence.ok; }
+            if (!spelled)            { cnt; }
+            var ex: relax.Expansion;
+            if (d.full || !reparse(d, text, ?ex)) { cnt; }
+            owned(?ex, d.here);
+            if (!matches(d, section, ?ex, data, len, at, stop, d.ri, end)) { cnt; }
+            put_char(d, '\n');
+            val err_left: err[fail.Fail] = put_stated(d);
+            if (sel err_left.err) {
+                vector.truncate[u8](d.out, start);
+                d.modes = saved;
+                ret res[u64, fail.Fail].err{err_left.err};
+            }
+            d.ri   = end;
+            d.read = n;
+            ret res[u64, fail.Fail].ok{stop - at};
+        }
+    }
+    vector.truncate[u8](d.out, start);
+    d.modes = saved;
+    ret res[u64, fail.Fail].ok{0};
+}

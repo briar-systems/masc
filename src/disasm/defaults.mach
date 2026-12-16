@@ -1,0 +1,330 @@
+use masc.asm.core;
+use masc.core.row;
+use masc.core.set;
+use masc.disasm.api.ENTRIES;
+use masc.disasm.api.LIBRARY;
+use masc.disasm.api.MEMORY;
+use masc.disasm.api.NOTES;
+use masc.disasm.model.Disasm;
+use masc.disasm.model.Restated;
+use masc.disasm.object.is_kind;
+use masc.disasm.object.mapping_symbol;
+use masc.disasm.object.name_of;
+use masc.disasm.object.same_view;
+use masc.disasm.object.section_of;
+use masc.disasm.object.symbol_of;
+use masc.disasm.output.held;
+use masc.disasm.output.whole;
+use mink.base.fail;
+use mink.base.store;
+use mink.base.table;
+use mink_arch:    mink.catalog.arch;
+use mink_trait:   mink.catalog.trait;
+use mink_literal: mink.format.coff.neutral.literal;
+use mink_group:   mink.model.group;
+use mink_object:  mink.model.object;
+use mink_section: mink.model.section;
+use mink.model.symbol;
+use std.collections.vector;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_len;
+use std.types.view.View;
+
+# whether object `o` holds every setting of abi row `row`
+pub fun holds_row(o: *mink_object.Object, row: *mink_arch.Abi) bool {
+    var k: usize = 0;
+    for (k < row.count) {
+        val opt_held: opt[mink_trait.Setting] = mink_object.effective(o, row.settings[k].axis);
+        if (!sel opt_held.some)                                       { ret false; }
+        if (!mink_trait.same(opt_held.some, row.settings[k].setting)) { ret false; }
+        k = k + 1;
+    }
+    ret true;
+}
+
+# the first abi row of the object's architecture whose every setting the object holds, none when no row's are
+pub fun conventions_of(o: *mink_object.Object) opt[*mink_arch.Abi] {
+    val f: *mink_arch.Family = o.target.arch.family;
+    var i: usize             = 0;
+    for (i < f.abi_count) {
+        val row: *mink_arch.Abi = f.abis[i];
+        i = i + 1;
+        if (row.arch == o.target.arch && holds_row(o, row)) { ret opt[*mink_arch.Abi].some{row}; }
+    }
+    ret opt[*mink_arch.Abi].none{};
+}
+
+# setting `s` of object `o` with the bytes it holds in the object's store borrowed
+pub fun borrowed_setting(o: *mink_object.Object, s: mink_trait.Setting) mink_trait.Setting {
+    if (sel s.text) { ret mink_trait.Setting.text{store.Held.borrowed{store.bytes(?o.store, ?s.text)}}; }
+    if (sel s.set)  { ret mink_trait.Setting.set{store.Held.borrowed{store.bytes(?o.store, ?s.set)}}; }
+    if (sel s.pair) {
+        val text: store.Held = store.Held.borrowed{store.bytes(?o.store, ?s.pair.text)};
+        ret mink_trait.Setting.pair{mink_trait.Paired{number: s.pair.number, text: text}};
+    }
+    ret s;
+}
+
+# the facts of the object no text of its sections states, refused
+pub fun stated(o: *mink_object.Object) err[fail.Fail] {
+    if (o.notes.len > 0)                                { ret whole(NOTES); }
+    if (table.count[mink_object.Entry](?o.entries) > 0) { ret whole(ENTRIES); }
+    if (sel o.library.some)                             { ret whole(LIBRARY); }
+    ret err[fail.Fail].ok{};
+}
+
+# whether the set serves `arch`
+pub fun serves(s: *set.Set, arch: *mink_arch.Arch) bool {
+    var i: u32 = 0;
+    for (i < s.arches.len) {
+        if (s.arches.at[i].arch == arch) { ret true; }
+        i = i + 1;
+    }
+    ret false;
+}
+
+# whether `n` spells `.weak.<w>.default.` and a name of at least one byte, the label a builder moves the definition of
+# a bare weak symbol `w` to, the name being its object's (`build.name_object`), which the object does not state
+fun default_named(w: View, n: View) bool {
+    val head: str   = ".weak.";
+    val tail: str   = ".default.";
+    val hn:   usize = str_len(head);
+    val tn:   usize = str_len(tail);
+    if (n.len <= hn + w.len + tn) { ret false; }
+    var i: usize = 0;
+    for (i < hn) {
+        if (n.data[i] != head[i]) { ret false; }
+        i = i + 1;
+    }
+    i = 0;
+    for (i < w.len) {
+        if (n.data[hn + i] != w.data[i]) { ret false; }
+        i = i + 1;
+    }
+    i = 0;
+    for (i < tn) {
+        if (n.data[hn + w.len + i] != tail[i]) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# the default definition of weak external `sym`, written as its own definition, none for a symbol with no such
+pub fun defaulted(d: *Disasm, sym: *mink_object.Symbol) opt[u32] {
+    if (sel sym.fallback.none) { ret opt[u32].none{}; }
+    val k: u32 = sym.fallback.some.symbol.index;
+    if (d.folded.data[k::usize] == 0 || symbol_of(d, d.folded.data[k::usize] - 1) != sym) { ret opt[u32].none{}; }
+    ret opt[u32].some{k};
+}
+
+# weak external `w`, symbol `n` less one, whose fallback is symbol `at`, folded with its fallback when that is a default definition of its own, no
+# relocation naming it (`named_by` counts each symbol's)
+fun folded_by(d: *Disasm, w: *mink_object.Symbol, at: u32, n: u32, named_by: *vector.Vector[u32]) {
+    if (at >= d.count || named_by.data[at::usize] != 0 || d.folded.data[at::usize] != 0) { ret; }
+    val t: *mink_object.Symbol = symbol_of(d, at);
+    if (t.binding != ?symbol.GLOBAL || t.kind != w.kind) { ret; }
+    if (sel t.fallback.some)                             { ret; }
+    val wn: View = name_of(d, w.name);
+    val tn: View = name_of(d, t.name);
+    if (!default_named(wn, tn)) { ret; }
+    if (sel t.def.absolute) {
+        if (t.def.absolute != 0) { ret; }
+    }
+    or (!sel t.def.placed) { ret; }
+    # every default the text folds is named after the one object name its `.object` states
+    val skip: usize = str_len(".weak.") + wn.len + str_len(".default.");
+    val obj:  View  = View{data: ?tn.data[skip], len: tn.len - skip};
+    if (d.object.len != 0 && !same_view(d.object, obj)) { ret; }
+    d.object                 = obj;
+    d.folded.data[at::usize] = n;
+}
+
+# each weak external whose fallback is the dialect's weak search to a global `.weak.<name>.default.<object>` of its own kind, that
+# no relocation names, which a bare `.weak <name>` states: the default is then written as the name's own definition, or
+# not at all when it is the absolute zero of a name never defined
+pub fun fold_defaults(d: *Disasm) err[fail.Fail] {
+    var i: u32 = 0;
+    for (i < d.count) {
+        if (!held(vector.push[u32](?d.folded, 0))) { ret whole(MEMORY); }
+        i = i + 1;
+    }
+    if (d.dialect.weak == nil) { ret err[fail.Fail].ok{}; }
+    var named_by: vector.Vector[u32] = vector.init[u32](d.a);
+    i = 0;
+    for (i < d.count) {
+        if (!held(vector.push[u32](?named_by, 0))) {
+            vector.dnit[u32](?named_by);
+            ret whole(MEMORY);
+        }
+        i = i + 1;
+    }
+    var k: u32 = 0;
+    for (k < table.count[mink_object.Reloc](?d.o.relocs)::u32) {
+        val r: *mink_object.Reloc = table.at[mink_object.Reloc](?d.o.relocs, table.nth[mink_object.Reloc](k::usize));
+        k = k + 1;
+        if (sel r.target.symbol) { named_by.data[r.target.symbol.index::usize] = named_by.data[r.target.symbol.index::usize] + 1; }
+        if (sel r.minus.some)    { named_by.data[r.minus.some.index::usize] = named_by.data[r.minus.some.index::usize] + 1; }
+    }
+    i = 0;
+    for (i < d.count) {
+        val w: *mink_object.Symbol = symbol_of(d, i);
+        i = i + 1;
+        if (w.binding != ?symbol.WEAKLY || !sel w.def.undefined) { cnt; }
+        if (sel w.fallback.some) {
+            if (w.fallback.some.search == d.dialect.weak) { folded_by(d, w, w.fallback.some.symbol.index, i, ?named_by); }
+        }
+    }
+    vector.dnit[u32](?named_by);
+    ret err[fail.Fail].ok{};
+}
+
+# each coff literal comdat restated by the keyed directive that makes it (`restated_literal`), its leader named by the
+# label at its place
+pub fun restate_literals(d: *Disasm) err[fail.Fail] {
+    var k: u32 = 0;
+    for (k < d.count) {
+        if (!held(vector.push[u32](?d.stands, 0))) { ret whole(MEMORY); }
+        k = k + 1;
+    }
+    val sections: u32 = table.count[mink_object.Section](?d.o.sections)::u32;
+    var i:        u32 = 0;
+    for (i < sections) {
+        if (!held(vector.push[Restated](?d.restated, Restated{keyed: nil, entsize: 0}))) { ret whole(MEMORY); }
+        restated_literal(d, i);
+        i = i + 1;
+    }
+    ret err[fail.Fail].ok{};
+}
+
+# section `i` restated when it is a literal mink's coff writer cut from a section of merged strings or constants
+# (`mink.format.coff.neutral.literal`): a select-any comdat of one entry, which no relocation patches, led by the name
+# the writer spells for its bytes and holding a named local at its start, which then stands for the leader. reassembled,
+# the keyed directive makes the merged section the writer cuts to this section again, and the label keeps its symbol
+fun restated_literal(d: *Disasm, i: u32) {
+    if (!sel d.dialect.sections.form.coff) { ret; }
+    val sec:       *mink_object.Section             = section_of(d, i);
+    val opt_group: opt[table.Id[mink_object.Group]] = sec.group;
+    if (sel opt_group.none)                          { ret; }
+    if (sel sec.owner.some || sel sec.contents.zero) { ret; }
+    val g: *mink_object.Group = mink_object.group_at(d.o, opt_group.some);
+    if (g.rule != ?mink_group.ANY || sel g.leader.some) { ret; }
+    var j: u32 = 0;
+    for (j < table.count[mink_object.Section](?d.o.sections)::u32) {
+        val opt_other: opt[table.Id[mink_object.Group]] = section_of(d, j).group;
+        j = j + 1;
+        if (sel opt_other.some) {
+            if (j - 1 != i && opt_other.some.index == opt_group.some.index) { ret; }
+        }
+    }
+    if (sites_in(d, i)) { ret; }
+    val bytes:    store.Bytes = mink_object.bytes(d.o, ?sec.contents);
+    val n:        u64         = bytes.len::u64;
+    val leading:  View        = name_of(d, g.signature);
+    var leader:   u32         = d.count;
+    var stand:    u32         = d.count;
+    var privates: u32         = 0;
+    var k:        u32         = 0;
+    for (k < d.count) {
+        val sym: *mink_object.Symbol = symbol_of(d, k);
+        k = k + 1;
+        if (!sel sym.def.placed) {
+            if (same_view(name_of(d, sym.name), leading)) { ret; }
+            cnt;
+        }
+        val p: mink_object.Place = sym.def.placed;
+        if (same_view(name_of(d, sym.name), leading)) {
+            if (p.section.index != i || p.offset != 0 || leader != d.count) { ret; }
+            leader = k - 1;
+            cnt;
+        }
+        if (p.section.index != i)                                                                          { cnt; }
+        if (is_kind(sym.kind, symbol.SECTION) || is_kind(sym.kind, symbol.FILE) || mapping_symbol(d, sym)) { cnt; }
+        if (sym.binding != ?symbol.LOCAL || name_of(d, sym.name).len == 0)                                 { ret; }
+        # a private name keeps its symbol only while a relocation names it, so the one there may be is the stand-in
+        if (privately(d, name_of(d, sym.name))) {
+            if (p.offset != 0 || privates > 0) { ret; }
+            privates = privates + 1;
+            stand    = k - 1;
+        }
+        or (p.offset == 0 && stand == d.count) { stand = k - 1; }
+    }
+    if (leader == d.count || stand == d.count)      { ret; }
+    if (privates > 0 && !named_by_reloc(d, leader)) { ret; }
+    var keyed:   *core.Keyed = nil;
+    var entsize: u64         = 0;
+    if ((n == 4 || n == 8 || n == 16 || n == 32) && sec.align <= n && mink_literal.spelled(?mink_section.MERGED_CONSTANTS, n, bytes.data, bytes.len, leading)) {
+        keyed   = ?core.KEYED[1];
+        entsize = n;
+    }
+    or {
+        var es: u64 = sec.align;
+        if (es == 0) { es = 1; }
+        if ((es == 1 || es == 2 || es == 4) && one_string(bytes, es) && mink_literal.spelled(?mink_section.MERGED_STRINGS, es, bytes.data, bytes.len, leading)) {
+            keyed   = ?core.KEYED[0];
+            entsize = es;
+        }
+    }
+    if (keyed == nil) { ret; }
+    d.restated.data[i::usize]    = Restated{keyed: keyed, entsize: entsize};
+    d.stands.data[leader::usize] = stand + 1;
+}
+
+# whether `name` starts with the dialect's private spelling, which the assembler keeps out of its symbol table unless a
+# relocation names it
+fun privately(d: *Disasm, name: View) bool {
+    val p: usize = str_len(d.dialect.private);
+    if (name.len < p) { ret false; }
+    var k: usize = 0;
+    for (k < p) {
+        if (name.data[k] != d.dialect.private[k]) { ret false; }
+        k = k + 1;
+    }
+    ret true;
+}
+
+# whether a relocation of the object names symbol `s`
+fun named_by_reloc(d: *Disasm, s: u32) bool {
+    var k: usize = 0;
+    for (k < table.count[mink_object.Reloc](?d.o.relocs)::usize) {
+        val r: *mink_object.Reloc = table.at[mink_object.Reloc](?d.o.relocs, table.nth[mink_object.Reloc](k));
+        k = k + 1;
+        if (sel r.target.symbol) {
+            if (r.target.symbol.index == s) { ret true; }
+        }
+    }
+    ret false;
+}
+
+# whether a relocation of the object is held by section `i`
+fun sites_in(d: *Disasm, i: u32) bool {
+    var k: usize = 0;
+    for (k < table.count[mink_object.Reloc](?d.o.relocs)::usize) {
+        if (table.at[mink_object.Reloc](?d.o.relocs, table.nth[mink_object.Reloc](k)).section.index == i) { ret true; }
+        k = k + 1;
+    }
+    ret false;
+}
+
+# whether `b` is one string of `es` byte elements: its last element zero and no other
+fun one_string(b: store.Bytes, es: u64) bool {
+    val n: u64 = b.len::u64;
+    if (n == 0 || n % es != 0) { ret false; }
+    var at: u64 = 0;
+    for (at < n) {
+        var zero: bool = true;
+        var k:    u64  = 0;
+        for (k < es) {
+            if (b.data[(at + k)::usize] != 0) { zero = false; }
+            k = k + 1;
+        }
+        if (zero != (at + es == n)) { ret false; }
+        at = at + es;
+    }
+    ret true;
+}

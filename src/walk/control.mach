@@ -1,0 +1,113 @@
+use masc.codec;
+use masc.core.ct;
+use masc.core.effect;
+use masc.core.field;
+use masc.core.footprint;
+use masc.core.operand;
+use masc.core.register;
+use masc.core.row;
+use masc.walk.access.reads_secret;
+use masc.walk.model.Point;
+use masc.walk.model.Touch;
+use masc.walk.model.Walk;
+use masc.walk.modes.unheld_needs;
+use masc.walk.registers.names_secret;
+use masc.walk.registers.popped_secret;
+use masc.walk.transfer.unaccrued;
+use std.math.bits;
+use std.types.bool.bool;
+use std.types.bool.true;
+use std.types.option.opt;
+use std.types.size.usize;
+
+# the latency refusal of a secret in an input of `ins`, none when its timing depends on no input holding one under the
+# walk's timing context, as `ct.latency` decides for each: an operand it reads, the data of a memory operand it reads, the
+# data of an access no operand names, and a register no operand names that it reads, but one it accrues flags into
+pub fun latency(w: *Walk, p: *Point, ins: *codec.Decoded, fp: *footprint.Footprint, secret: u32) opt[ct.Refusal] {
+    val c:  *ct.Class        = ins.inst.row.ct;
+    val r:  *operand.Operand = ins.inst.row.operands.at;
+    var op: u32              = 0;
+    for (op < ins.inst.count && op < 32) {
+        if ((fp.roles.at[op] & operand.READ) != 0) {
+            var held: bool  = (secret & (1::u32 << op)) != 0;
+            var k:    usize = 0;
+            for (k < w.touches.len) {
+                val t: *Touch = ?w.touches.data[k];
+                if (t.operand::u32 == op && reads_secret(w, p, t)) { held = true; }
+                k = k + 1;
+            }
+            if (held) {
+                val opt_refused: opt[ct.Refusal] = ct.latency(c, w.timing, w.file, ct.Input.operand{op::u8});
+                if (sel opt_refused.some) {
+                    var refused: ct.Refusal = opt_refused.some;
+                    unheld_needs(w, ?r[op], ?refused);
+                    ret opt[ct.Refusal].some{refused};
+                }
+            }
+        }
+        op = op + 1;
+    }
+    var k: usize = 0;
+    for (k < w.touches.len) {
+        val t: *Touch = ?w.touches.data[k];
+        if (t.operand == field.NO_OPERAND && reads_secret(w, p, t)) {
+            val opt_refused: opt[ct.Refusal] = ct.latency(c, w.timing, w.file, ct.Input.access{});
+            if (sel opt_refused.some) { ret opt_refused; }
+        }
+        k = k + 1;
+    }
+    var word: usize = 0;
+    for (word < w.words) {
+        # a row an instruction adds its flags to is read only to keep them, which its timing never depends on
+        var pending: u64 = unaccrued(w, fp.reads.data[word] & ~w.named.data[word] & p.taint.data[word], word, fp.written.data[word]);
+        for (pending != 0) {
+            val row: u32 = word::u32 * 64 + bits.ctz(pending)::u32;
+            pending = pending & (pending - 1);
+            val opt_refused: opt[ct.Refusal] = ct.latency(c, w.timing, w.file, ct.Input.register{register.id_of(?w.file.registers[row])});
+            if (sel opt_refused.some) { ret opt_refused; }
+        }
+        word = word + 1;
+    }
+    ret opt[ct.Refusal].none{};
+}
+
+# the first operand of `ins` whose registers hold a secret, field.NO_OPERAND when none does
+pub fun first_secret(secret: u32, count: u32) u8 {
+    var op: u32 = 0;
+    for (op < count && op < 32) {
+        if ((secret & (1::u32 << op)) != 0) { ret op::u8; }
+        op = op + 1;
+    }
+    ret field.NO_OPERAND;
+}
+
+# the control refusal of `ins`: a transfer that may fall through decided by a secret, or one to a target formed from
+# one. `held` is whether what it reads but the values it pops is secret, and `stacked` whether a value it pops is.
+# the values a transfer pops decide it only through the condition and the chooser its effect names, but for a
+# conditional or indirect one that names neither, which every value it reads may decide
+pub fun control(w: *Walk, p: *Point, ins: *codec.Decoded, c: *effect.Control, held: bool, stacked: bool, secret: u32) opt[ct.Refusal] {
+    if (c.transfer == effect.NONE || c.transfer == effect.MERGE) { ret opt[ct.Refusal].none{}; }
+    if (c.conditional) {
+        if (c.condition != 0) {
+            if (popped_secret(p, c.condition)) { ret opt[ct.Refusal].some{ct.refusal(ct.CONTROL, field.NO_OPERAND)}; }
+        }
+        or (held || stacked) { ret opt[ct.Refusal].some{ct.refusal(ct.CONTROL, first_secret(secret, ins.inst.count))}; }
+    }
+    if (popped_secret(p, c.chooses)) { ret opt[ct.Refusal].some{ct.refusal(ct.CONTROL, field.NO_OPERAND)}; }
+    if (c.target == effect.INDIRECT || (c.target == effect.UNTARGETED && c.transfer == effect.RETURN)) {
+        if (c.operand == field.NO_OPERAND) {
+            var decided: bool = held;
+            if (c.target == effect.INDIRECT && c.chooses == 0) { decided = held || stacked; }
+            if (decided)                                       { ret opt[ct.Refusal].some{ct.refusal(ct.CONTROL, field.NO_OPERAND)}; }
+            ret opt[ct.Refusal].none{};
+        }
+        if (names_secret(w, p, ins, c.operand)) { ret opt[ct.Refusal].some{ct.refusal(ct.CONTROL, c.operand)}; }
+        var k: usize = 0;
+        for (k < w.touches.len) {
+            val t: *Touch = ?w.touches.data[k];
+            if (t.operand == c.operand && reads_secret(w, p, t)) { ret opt[ct.Refusal].some{ct.refusal(ct.CONTROL, c.operand)}; }
+            k = k + 1;
+        }
+    }
+    ret opt[ct.Refusal].none{};
+}
