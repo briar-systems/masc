@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.6] - 2026-12-17
+
+### Added
+
+- An alignment can state a span, the label its region of code ends at, and then pads only where the region would otherwise touch one more boundary block than its length needs, so at most (S-1) mod n bytes for a region of S bytes. The padding is worked out from the settled encodings. A span holding another span alignment is refused (#1364).
+
+### Fixed
+
+- An x86 address term is read as a register only when the register is the whole token, so a symbol such as `cs.mach` or `eipx` is read as a symbol (#808).
+
 ## [0.9.5] - 2026-12-16
 
 masc takes mink `^0.10.6`.
