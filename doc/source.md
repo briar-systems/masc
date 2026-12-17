@@ -142,8 +142,10 @@ boundary, the most bytes it pads. `.fit n, label` takes them after its label.
 would otherwise reach into one more n-byte block than its length needs, which
 is at most its length less one, modulo n. The length is the one the settled
 layout gives, after every branch has taken its final form. An alignment inside
-the span counts at the size the pass before gave it. `label` must be placed
-after the directive in the same section. A code alignment the linker realigns
+the span counts at the size the pass before gave it. An alignment with a span
+of its own inside a span is refused, naming both labels: each one's padding
+would move the other, and no growth bounds that. `label` must be placed after
+the directive in the same section. A code alignment the linker realigns
 takes no limit and no span.
 
 Padding never changes whether the layout settles. A pass places every fragment
