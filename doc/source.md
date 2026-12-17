@@ -131,9 +131,29 @@ A symbol named in an operand and defined nowhere becomes an undefined global.
 | `.align n`                         | align, in bytes on x86 and as a power of two on AArch64 and RISC-V |
 | `.balign n`                        | align to n bytes                           |
 | `.p2align n`                       | align to 2^n bytes                         |
+| `.fit n, label`                    | lay the code up to `label` in as few n-byte blocks as its length allows |
 | `.reloc offset, KIND, expr`        | a relocation stated by hand, by the format's name of its kind |
 
 An alignment in a code section is filled with the set's no-op patterns.
+
+Every alignment takes an optional fill byte and an optional limit after its
+boundary, the most bytes it pads. `.fit n, label` takes them after its label.
+`.fit` pads to the boundary only where the code from the directive to `label`
+would otherwise reach into one more n-byte block than its length needs, which
+is at most its length less one, modulo n. The length is the one the settled
+layout gives, after every branch has taken its final form. An alignment inside
+the span counts at the size the pass before gave it. An alignment with a span
+of its own inside a span is refused, naming both labels: each one's padding
+would move the other, and no growth bounds that. `label` must be placed after
+the directive in the same section. A code alignment the linker realigns
+takes no limit and no span.
+
+Padding never changes whether the layout settles. A pass places every fragment
+from the sizes the passes before left, and only instructions and leb128 values
+grow from pass to pass. Each only grows, and each has a longest form, so the
+number of passes stays bounded. The padding is worked out again in each pass
+from that pass's offsets and lengths. The pass that settles is the one where
+nothing grows, so its padding is measured against the final encodings.
 
 ## Sections
 
