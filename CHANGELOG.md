@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.7] - 2026-12-17
+
+### Added
+
+- A row names its `wider` row, the form of the same operation that reaches registers past the row's own (x86's evex forms reaching xmm16 to xmm31, and apx forms reaching r16 to r31), with `row.narrow_of` mapping their operands. A pair holds only where the wider row computes the same bits with its optional mask absent. Forms whose mnemonics differ, such as `vmovdqu` and `vmovdqu32` or `vpand` and `vpandd`, are paired from a data file citing the Intel SDM. 1259 rows carry one (#813).
+
+### Changed
+
+- An x86 scalar or move operand counts as the full width of its register class when vex and evex forms are matched, so 193 evex scalar rows now give way to their shorter vex twin, as the packed rows already did. A twin is chosen after its timing is known, so one at the row's own opcode that keeps the row's timing wins (#813).
+
 ## [0.9.6] - 2026-12-17
 
 ### Added
