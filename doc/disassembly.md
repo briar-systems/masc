@@ -127,24 +127,25 @@ identity` before its label. An object that lists the symbols whose addresses
 are significant restates the list by `.addrsig` lines, and the constant-time
 ranges its mink note carries print as `.ct_begin` and `.ct_end` lines.
 
-Line records are restated as `.file` and `.loc` lines, and call frame
-records as `.cfi_*` lines: `.cfi_startproc` right after the label of the
-function where its frame begins, its `.cfi_personality`, `.cfi_lsda` and
-`.cfi_signal_frame`, each rule as its directive before the statement it
-takes effect at, and `.cfi_endproc` where the frame ends. The tables the
-object names are restated by `.cfi_sections`. A frame whose function has a
-section symbol's or a nameless symbol's place is named by a label the
-disassembler states there, as a relocation is. The text states each frame's
-rules, not the bytes of its table: the alignment factors a compiler encoded
-them in, as LLVM's data factor of -8 on riscv64, are not restated, and the
-reassembled table states the same rules in the set's own. Refused are a frame
-whose starting rules are not the ones the set begins every `.cfi_startproc`
-from, a rule the set's factors do not divide, a rule no directive states (an
-offset that scales, a save narrower than the register's natural width, a
-prologue or epilogue mark), frames that overlap, a pointer no label names,
-and frames on a format whose unwind table is no call frame table. Windows
-unwind data prints as the `.xdata` and `.pdata` sections' bytes and their
-`.reloc` lines.
+Line records are restated as `.file` and `.loc` lines, and a relocation of
+the table they make names it by its section, as `.long .debug_line`. Call
+frame records are restated as `.cfi_*` lines: `.cfi_startproc` right after
+the label of the function where its frame begins, its `.cfi_personality`,
+`.cfi_lsda` and `.cfi_signal_frame`, each rule as its directive before the
+statement it takes effect at, and `.cfi_endproc` where the frame ends. The
+tables the object names are restated by `.cfi_sections`. A frame whose
+function has a section symbol's or a nameless symbol's place is named by a
+label the disassembler states there, as a relocation is. The text states
+each frame's rules, not the bytes of its table: the alignment factors a
+compiler encoded them in, as LLVM's data factor of -8 on riscv64, are not
+restated, and the reassembled table states the same rules in the set's own.
+Refused are a frame whose starting rules are not the ones the set begins
+every `.cfi_startproc` from, a rule the set's factors do not divide, a rule
+no directive states (an offset that scales, a save narrower than the
+register's natural width, a prologue or epilogue mark), frames that overlap,
+a pointer no label names, and frames on a format whose unwind table is no
+call frame table. Windows unwind data prints as the `.xdata` and `.pdata`
+sections' bytes and their `.reloc` lines.
 
 A later section of a name already entered is opened apart by the dialect's
 unique number on ELF, as `.section .text.hot, "ax", @progbits, unique, 1`,

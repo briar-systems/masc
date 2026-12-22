@@ -129,6 +129,10 @@ COFF reads `.scl` 2 (external) and 3 (static) and `.type` 32 (function) and 0
 (none). Mach-O holds no symbol kind or size, so its text states neither.
 
 A symbol named in an operand and defined nowhere becomes an undefined global.
+The one exception is the name of the section the format writes the line table
+to, `.debug_line` on ELF, in a source that states `.loc` lines. It names the
+start of the table those lines make, as `.long .debug_line` in a DWARF unit
+names its table, unless the source declares the name itself.
 
 ## Data, fill and alignment
 
