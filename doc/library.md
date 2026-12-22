@@ -48,11 +48,11 @@ Per set, the list forwards the generated catalogs a compiler names rows,
 registers and extensions by: for x86 `x86_gen_extension`,
 `x86_gen_register`, `x86_gen_row`, `x86_gen_row_index` and `x86_set`, for
 AArch64 `aarch64_field`, `aarch64_gen_extension`, `aarch64_gen_register`,
-`aarch64_gen_row` and `aarch64_set`, for RISC-V the same four generated
-modules, `riscv_mode` and `riscv_set`, for wasm its generated rows and
-extensions with `wasm_body`, `wasm_fixup`, `wasm_kind`, `wasm_leb`,
-`wasm_object`, `wasm_stream`, `wasm_text` and `wasm_valtype`, and for SPIR-V
-`spirv_gen_extension`, `spirv_gen_operand`, `spirv_gen_row`,
+`aarch64_gen_row`, `aarch64_gen_row_index` and `aarch64_set`, for RISC-V the
+same four generated modules, `riscv_mode` and `riscv_set`, for wasm its
+generated rows and extensions with `wasm_body`, `wasm_fixup`, `wasm_kind`,
+`wasm_leb`, `wasm_object`, `wasm_stream`, `wasm_text` and `wasm_valtype`,
+and for SPIR-V `spirv_gen_extension`, `spirv_gen_operand`, `spirv_gen_row`,
 `spirv_gen_row_index` and `spirv_kind`.
 
 ## The core
