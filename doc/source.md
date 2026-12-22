@@ -110,7 +110,7 @@ directive binds it otherwise:
 | `.local name`                  | bind locally (ELF)                              |
 | `.unique name`                 | bind as the one definition in the process (ELF `STB_GNU_UNIQUE`) |
 | `.hidden`, `.internal`, `.protected` | set the visibility                        |
-| `.type name, @kind`            | the kind, `@function` or `@object` (ELF). `%` may stand for `@` |
+| `.type name, @kind`            | the kind, as `@function`, `@object` or `@gnu_indirect_function` (ELF). `%` may stand for `@` |
 | `.size name, expr`             | the size (ELF)                                  |
 | `.def name`, `.scl n`, `.type n`, `.endef` | a COFF symbol's class and type      |
 | `.set name, expr`, `.equ name, expr` | equate a name to a value or symbol        |
@@ -199,7 +199,9 @@ returns to the section before the current one.
   flag with a signature and `comdat` puts the section in a comdat group, and
   an `o` flag with the name of a section orders it after that one. `unique,
   N` opens a section apart from the others of its name. A group that is no
-  comdat group is refused.
+  comdat group is refused. The types are `progbits`, `nobits`, `note`,
+  `init_array`, `fini_array` and `preinit_array`, and `0x6ffffff4` for the
+  stack trace records of SHT_GNU_SFRAME.
 - Mach-O: the name as `segment,section`, then `type, attribute+attribute`.
   The types are the S_ section types spelled in lower case, as `regular`,
   `zerofill` or `cstring_literals`, and the attributes read are
