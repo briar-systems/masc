@@ -95,7 +95,10 @@ only a store of no secret to bytes the walk places exactly, off one
 register's value at an offset and of a length it knows, makes those bytes
 public again, since a store the walk cannot place exactly may miss the
 secret it would overwrite, and a later secret stored where it may alias
-them takes them back. a global's bytes stay as its seed says. data the program never writes, as a
+them takes them back. a store that may leave any of its bytes as they were
+(`operand.KEEP`), as an opmasked or a string store, only ever adds secrecy:
+it makes no byte public, counts none as written and leaves a slot no value a
+later load takes. a global's bytes stay as its seed says. data the program never writes, as a
 constant pool's (`Site.constant`), holds only what a seed of its own symbol
 says, whatever any store or call does, and a symbol's got slot, which the
 loader fills before the code runs and no store of the code reaches, holds
