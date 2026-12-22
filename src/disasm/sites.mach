@@ -1,0 +1,480 @@
+# a function an object file holds, as the constant-time walk reads it
+#
+# the bytes an object holds are not the code that runs: the link fills each field a relocation patches, and until then
+# a jump's field sends it anywhere, as back to its own start. so a function is read here with its relocations: each jump
+# inside it written with the distance the link gives it, each jump that leaves it marked as leaving, and every other
+# field the link fills given a site, so the walk takes nothing it holds for a value.
+
+use build_encode: masc.build.encode;
+use masc.codec;
+use masc.core.compress;
+use masc.core.effect;
+use masc.core.field;
+use masc.core.fixup;
+use masc.core.inst;
+use masc.core.operand;
+use masc.core.query;
+use masc.core.requirement;
+use masc.core.set;
+use masc.core.state;
+use masc.disasm.fixups.symbolic;
+use masc.disasm.model.PROBE;
+use masc.walk.api.Site;
+use masc.walk.api.Unread;
+
+use mink.base.store;
+use mink.base.table;
+use mink_object: mink.model.object;
+use mink.model.reloc;
+
+use A: std.allocator;
+use std.collections.sort;
+use std.collections.vector;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+
+pub val FIELDLESS: str = "a relocation of a field no operand of the instruction takes";
+
+pub val ELSEWHERE: str = "a jump into another section, whose code the walk does not read";
+
+pub val UNFOLLOWED: str = "a jump whose relocation names no place the walk can follow";
+
+pub val OVERLAID: str = "a jump into a field the link fills";
+
+# what the walk reads of a function an object holds
+# ---
+# bytes: the function's bytes, each jump to a place in it holding the distance the link gives it
+# sites: a site for each operand a relocation fills, in ascending offset. each names no symbol, so the walk places no
+#        address by one and an access through it stays one the walk does not place
+pub rec Body {
+    bytes: vector.Vector[u8];
+    sites: vector.Vector[Site];
+}
+
+# a relocation of the function's bytes that computes a value
+# ---
+# offset: of its field, from the function's start
+# reloc:  the object's
+rec Patch {
+    offset: usize;
+    reloc:  *mink_object.Reloc;
+}
+
+# what an instruction read so far makes of a byte of the function
+# ---
+# UNREAD: nothing, no instruction read covers it
+# STARTS: one starts there
+# FILLED: the link fills it or a byte before it in its instruction
+def Cover: u8;
+
+val UNREAD: Cover = 0;
+val STARTS: Cover = 1;
+val FILLED: Cover = 2;
+
+# the reading of one function
+# ---
+# set:      the set it is encoded in
+# ctx:      the context it is decoded under
+# object:   the object holding it
+# place:    where it starts
+# patches:  the relocations of its bytes that compute a value, in ascending offset
+# covers:   what the instructions read make of each byte
+# queue:    where instructions still to read start
+# expanded: the set's compressions by shorter row, which map an operand decoded to the one written
+# values:   the operand values of the instruction decoded
+# alts:     the requirements a decode notes
+# tried:    the bytes a probe encodes
+# fixups:   the fixups a probe leaves
+# body:     what is read
+rec Reading {
+    set:      *set.Set;
+    ctx:      *state.Context;
+    object:   *mink_object.Object;
+    place:    mink_object.Place;
+    patches:  vector.Vector[Patch];
+    covers:   vector.Vector[Cover];
+    queue:    vector.Vector[usize];
+    expanded: compress.Expansions;
+    values:   vector.Vector[operand.Value];
+    alts:     vector.Vector[requirement.Alternative];
+    tried:    vector.Vector[u8];
+    fixups:   vector.Vector[field.Fixup];
+    body:     *Body;
+}
+
+# where a jump goes
+# ---
+# inside:  an offset in the function
+# leaves:  out of it
+# refused: where the walk cannot follow it, and why
+tag Aim: u8 {
+    inside: usize;
+    leaves;
+    refused: str;
+}
+
+fun by_offset(x: *Patch, y: *Patch) i64 {
+    if (x.offset < y.offset) { ret -1; }
+    if (x.offset > y.offset) { ret 1; }
+    ret 0;
+}
+
+fun by_start(x: *Site, y: *Site) i64 {
+    if (x.at < y.at) { ret -1; }
+    if (x.at > y.at) { ret 1; }
+    ret 0;
+}
+
+fun went() res[opt[Unread], A.Error] {
+    ret res[opt[Unread], A.Error].ok{opt[Unread].none{}};
+}
+
+fun stopped(message: str, at: usize) res[opt[Unread], A.Error] {
+    ret res[opt[Unread], A.Error].ok{opt[Unread].some{Unread{message: message, offset: at::u64}}};
+}
+
+fun failed(e: A.Error) res[opt[Unread], A.Error] {
+    ret res[opt[Unread], A.Error].err{e};
+}
+
+# the storage of `b` given back
+pub fun body_dnit(b: *Body) {
+    vector.dnit[u8](?b.bytes);
+    vector.dnit[Site](?b.sites);
+}
+
+# the machine code of the function of `size` bytes at `place` in `o`, which its section's bytes hold, read into `out`
+# for the walk. the instructions control reaches are read, by every way a branch may go, so data among the code is not
+# taken for instructions and no relocation the walk could reach is missed. code no row decodes is left for the walk to
+# answer
+# ---
+# a:     the allocator `out` is held in
+# s:     the set the code is encoded in
+# ctx:   the context the walk reads it under
+# o:     the object
+# place: where the function starts
+# size:  its bytes
+# out:   the function read, `body_dnit` gives it back, and holding nothing unless the answer is none
+# ret:   none, or the relocation the walk cannot read the function past, or the allocator's refusal
+pub fun body_init(a: *A.Allocator, s: *set.Set, ctx: *state.Context, o: *mink_object.Object, place: mink_object.Place, size: usize, out: *Body) res[opt[Unread], A.Error] {
+    @out = Body{bytes: vector.init[u8](a), sites: vector.init[Site](a)};
+    var rd: Reading = Reading{
+        set:     s,
+        ctx:     ctx,
+        object:  o,
+        place:   place,
+        patches: vector.init[Patch](a),
+        covers:  vector.init[Cover](a),
+        queue:   vector.init[usize](a),
+        values:  vector.init[operand.Value](a),
+        alts:    vector.init[requirement.Alternative](a),
+        tried:   vector.init[u8](a),
+        fixups:  vector.init[field.Fixup](a),
+        body:    out,
+    };
+    if (!compress.expansions(a, s.codec, s.compress, ?rd.expanded)) { ret failed(A.Error.exhausted{}); }
+
+    val res_read: res[opt[Unread], A.Error] = read(?rd, size);
+    vector.dnit[Patch](?rd.patches);
+    vector.dnit[Cover](?rd.covers);
+    vector.dnit[usize](?rd.queue);
+    compress.dnit(?rd.expanded);
+    vector.dnit[operand.Value](?rd.values);
+    vector.dnit[requirement.Alternative](?rd.alts);
+    vector.dnit[u8](?rd.tried);
+    vector.dnit[field.Fixup](?rd.fixups);
+
+    var whole: bool = false;
+    if (sel res_read.ok) { whole = sel res_read.ok.none; }
+    if (!whole)          { body_dnit(out); }
+    ret res_read;
+}
+
+# the `size` bytes of the function read into the body, from its start on
+fun read(rd: *Reading, size: usize) res[opt[Unread], A.Error] {
+    val err_copied: err[A.Error] = copied(rd, size);
+    if (sel err_copied.err) { ret failed(err_copied.err); }
+    val err_gathered: err[A.Error] = gathered(rd, size);
+    if (sel err_gathered.err) { ret failed(err_gathered.err); }
+
+    val err_first: err[A.Error] = queued(rd, 0);
+    if (sel err_first.err) { ret failed(err_first.err); }
+    for (rd.queue.len > 0) {
+        val at: usize = rd.queue.data[rd.queue.len - 1];
+        vector.truncate[usize](?rd.queue, rd.queue.len - 1);
+        if (rd.covers.data[at] == STARTS) { cnt; }
+        val res_visited: res[opt[Unread], A.Error] = visited(rd, at);
+        if (sel res_visited.err)     { ret res_visited; }
+        if (sel res_visited.ok.some) { ret res_visited; }
+    }
+
+    sort.sort_by[Site](rd.body.sites.data, rd.body.sites.len, by_start);
+    ret went();
+}
+
+# the function's bytes copied, none of them read yet
+fun copied(rd: *Reading, size: usize) err[A.Error] {
+    val sec:       *mink_object.Section = table.at[mink_object.Section](?rd.object.sections, rd.place.section);
+    val held:      store.Bytes          = mink_object.bytes(rd.object, ?sec.contents);
+    val res_bytes: res[usize, A.Error]  = vector.reserve[u8](?rd.body.bytes, size);
+    if (sel res_bytes.err) { ret err[A.Error].err{res_bytes.err}; }
+    val res_covers: res[usize, A.Error] = vector.reserve[Cover](?rd.covers, size);
+    if (sel res_covers.err) { ret err[A.Error].err{res_covers.err}; }
+
+    var i: usize = 0;
+    for (i < size) {
+        rd.body.bytes.data[i] = held.data[rd.place.offset::usize + i];
+        rd.covers.data[i]     = UNREAD;
+        i                     = i + 1;
+    }
+    vector.commit[u8](?rd.body.bytes, size);
+    vector.commit[Cover](?rd.covers, size);
+    ret err[A.Error].ok{};
+}
+
+# the relocations of the function's bytes gathered in ascending offset, a marker, which computes no value, left out
+fun gathered(rd: *Reading, size: usize) err[A.Error] {
+    val count: usize = table.count[mink_object.Reloc](?rd.object.relocs);
+    var i:     usize = 0;
+    for (i < count) {
+        val r: *mink_object.Reloc = table.at[mink_object.Reloc](?rd.object.relocs, table.nth[mink_object.Reloc](i));
+        i = i + 1;
+        if (r.section.index != rd.place.section.index)                             { cnt; }
+        if (r.offset < rd.place.offset || r.offset - rd.place.offset >= size::u64) { cnt; }
+        if (sel r.target.none || reloc.has(r.kind, reloc.MARKER))                  { cnt; }
+        val patch:      Patch               = Patch{offset: (r.offset - rd.place.offset)::usize, reloc: r};
+        val res_pushed: res[usize, A.Error] = vector.push[Patch](?rd.patches, patch);
+        if (sel res_pushed.err) { ret err[A.Error].err{res_pushed.err}; }
+    }
+
+    sort.sort_by[Patch](rd.patches.data, rd.patches.len, by_offset);
+    ret err[A.Error].ok{};
+}
+
+# the instruction starting at `at` queued to be read, one past the function's end being none of its
+fun queued(rd: *Reading, at: usize) err[A.Error] {
+    if (at >= rd.body.bytes.len) { ret err[A.Error].ok{}; }
+    val res_pushed: res[usize, A.Error] = vector.push[usize](?rd.queue, at);
+    if (sel res_pushed.err) { ret err[A.Error].err{res_pushed.err}; }
+    ret err[A.Error].ok{};
+}
+
+# the first relocation at or past `at`, a binary search
+fun first_patch(rd: *Reading, at: usize) usize {
+    var lo: usize = 0;
+    var hi: usize = rd.patches.len;
+    for (lo < hi) {
+        val mid: usize = lo + (hi - lo) / 2;
+        if (rd.patches.data[mid].offset < at) { lo = mid + 1; }
+        or                                    { hi = mid; }
+    }
+    ret lo;
+}
+
+# the instruction at `at` read: its jump written where the link sends it, its sites added, and where control goes from
+# it queued
+fun visited(rd: *Reading, at: usize) res[opt[Unread], A.Error] {
+    if (rd.covers.data[at] == FILLED) { ret stopped(OVERLAID, at); }
+    val bytes:       *vector.Vector[u8]                = ?rd.body.bytes;
+    val res_decoded: res[codec.Decoded, field.Refusal] = codec.decode_grown(rd.set.codec, rd.ctx, bytes.data, bytes.len, at, ?rd.values, ?rd.alts);
+    if (sel res_decoded.err) {
+        if (sel res_decoded.err.cause.memory) { ret failed(res_decoded.err.cause.memory); }
+        ret went();
+    }
+
+    var ins:    codec.Decoded                = res_decoded.ok;
+    val values: operand.Values               = operand.Values{at: ins.inst.values, len: ins.inst.count};
+    val answer: query.Answer[effect.Control] = query.control(rd.set.codec.registers, ins.inst.row.operands.at, ins.inst.row.effect, values);
+    val first:  usize                        = first_patch(rd, at);
+    var end:    usize                        = first;
+    var filled: [operand.MAX_OPERANDS]bool;
+    for (end < rd.patches.len && rd.patches.data[end].offset < at + ins.len) { end = end + 1; }
+    if (first < end && !covered(rd, at, rd.patches.data[first].offset, ins.len)) { ret stopped(OVERLAID, at); }
+    rd.covers.data[at] = STARTS;
+
+    var c:      effect.Control;
+    var leaves: bool = false;
+    val known:  bool = sel answer.decided;
+    if (sel answer.decided) { c = answer.decided; }
+    val jumps: bool = known && c.transfer == effect.JUMP && c.target == effect.DIRECT && c.operand::u32 < ins.inst.count;
+
+    var i: usize = first;
+    for (i < end) {
+        val p:   *Patch = ?rd.patches.data[i];
+        val off: usize  = p.offset - at;
+        i = i + 1;
+        val res_held: res[opt[u8], A.Error] = holder(rd, ?ins.inst, off);
+        if (sel res_held.err)     { ret failed(res_held.err); }
+        if (sel res_held.ok.none) { ret stopped(FIELDLESS, p.offset); }
+        val k: u8 = res_held.ok.some;
+        if (filled[k]) { ret stopped(FIELDLESS, p.offset); }
+        filled[k] = true;
+        if (!jumps || k != c.operand) { cnt; }
+
+        val aim: Aim = aimed(rd, p.reloc, ?ins, k, off);
+        if (sel aim.refused) { ret stopped(aim.refused, p.offset); }
+        if (sel aim.leaves)  { leaves = true; }
+        if (sel aim.inside) {
+            val res_sent: res[bool, A.Error] = sent(rd, at, ?ins, k, aim.inside);
+            if (sel res_sent.err) { ret failed(res_sent.err); }
+            if (!res_sent.ok)     { ret stopped(UNFOLLOWED, p.offset); }
+        }
+    }
+
+    if (first < end) {
+        val res_sited: res[bool, A.Error] = sited(rd, at, ?ins, ?filled, c.operand, leaves);
+        if (sel res_sited.err) { ret failed(res_sited.err); }
+        if (!res_sited.ok)     { ret stopped(FIELDLESS, rd.patches.data[first].offset); }
+    }
+    if (!known) { ret went(); }
+
+    if (jumps && !leaves) {
+        val v: operand.Value = ins.inst.values[c.operand];
+        if (sel v.relative) {
+            var to: i64 = at::i64 + v.relative;
+            if (operand.anchor_of(?ins.inst.row.operands.at[c.operand]) == operand.END) { to = to + ins.len::i64; }
+            if (to >= 0) {
+                val err_queued: err[A.Error] = queued(rd, to::usize);
+                if (sel err_queued.err) { ret failed(err_queued.err); }
+            }
+        }
+    }
+    if (effect.falls(?c)) {
+        val err_queued: err[A.Error] = queued(rd, at + ins.len);
+        if (sel err_queued.err) { ret failed(err_queued.err); }
+    }
+    ret went();
+}
+
+# the bytes from `from` to the end of the instruction of `len` bytes at `at` marked as filled by the link, false where
+# an instruction read already starts at one
+fun covered(rd: *Reading, at: usize, from: usize, len: usize) bool {
+    var i: usize = from;
+    if (i == at) { i = i + 1; }
+    for (i < at + len) {
+        if (rd.covers.data[i] == STARTS) { ret false; }
+        rd.covers.data[i] = FILLED;
+        i                 = i + 1;
+    }
+    ret true;
+}
+
+# the operand of `ins` whose field a relocation `off` bytes into it patches, none for none: the one a symbol in leaves a
+# fixup there, under the kind it takes when it states none or, for a field only another kind may fill, as a move wide's
+# group, under one the set binds
+fun holder(rd: *Reading, ins: *inst.Inst, off: usize) res[opt[u8], A.Error] {
+    var k: u32 = 0;
+    for (k < ins.count) {
+        if (operand.default_fixup(?ins.row.operands.at[k]) != operand.NO_FIXUP) {
+            val res_own: res[bool, A.Error] = lands(rd, ins, k, operand.NO_FIXUP, off);
+            if (sel res_own.err) { ret res[opt[u8], A.Error].err{res_own.err}; }
+            if (res_own.ok)      { ret res[opt[u8], A.Error].ok{opt[u8].some{k::u8}}; }
+            var i: u32 = 0;
+            for (i < rd.set.bindings.len) {
+                val b: *fixup.Binding = ?rd.set.bindings.at[i];
+                i = i + 1;
+                if (!fixup.binds(b, rd.object.target.arch)) { cnt; }
+                val res_bound: res[bool, A.Error] = lands(rd, ins, k, b.fixup, off);
+                if (sel res_bound.err) { ret res[opt[u8], A.Error].err{res_bound.err}; }
+                if (res_bound.ok)      { ret res[opt[u8], A.Error].ok{opt[u8].some{k::u8}}; }
+            }
+        }
+        k = k + 1;
+    }
+    ret res[opt[u8], A.Error].ok{opt[u8].none{}};
+}
+
+# whether `ins` with a symbol of fixup kind `stated` in operand `k` encodes with that operand's fixup `off` bytes in
+fun lands(rd: *Reading, ins: *inst.Inst, k: u32, stated: operand.FixupKind, off: usize) res[bool, A.Error] {
+    var values: [operand.MAX_OPERANDS]operand.Value;
+    var i:      u32 = 0;
+    for (i < ins.count) {
+        values[i] = ins.values[i];
+        i         = i + 1;
+    }
+    values[k] = symbolic(values[k], operand.Symbol{id: PROBE, addend: 0, fixup: stated});
+
+    var tried: inst.Inst = inst.Inst{row: ins.row, values: ?values[0], count: ins.count, form: ins.form};
+    vector.truncate[u8](?rd.tried, 0);
+    vector.truncate[field.Fixup](?rd.fixups, 0);
+    val res_done: res[usize, field.Refusal] = codec.encode(rd.set.codec, rd.ctx, ?tried, ?rd.tried, ?rd.fixups);
+    if (sel res_done.err) {
+        if (sel res_done.err.cause.memory) { ret res[bool, A.Error].err{res_done.err.cause.memory}; }
+        ret res[bool, A.Error].ok{false};
+    }
+
+    var f: usize = 0;
+    for (f < rd.fixups.len) {
+        if (rd.fixups.data[f].operand == k::u8 && rd.fixups.data[f].offset == off) { ret res[bool, A.Error].ok{true}; }
+        f = f + 1;
+    }
+    ret res[bool, A.Error].ok{false};
+}
+
+# where relocation `r`, `off` bytes into the jump `ins`, sends it through operand `k`. a place in the function's section
+# outside it is out of it, as one the assembler resolved is, and one in another section may be more of the function, as
+# a cold part laid out apart is, so it is not taken for a tail call. a weak external goes where its fallback says unless
+# another object defines it, so it is followed nowhere
+fun aimed(rd: *Reading, r: *mink_object.Reloc, ins: *codec.Decoded, k: u8, off: usize) Aim {
+    if (sel r.target.absolute)                                        { ret Aim.leaves{}; }
+    if (sel r.minus.some)                                             { ret Aim.refused{UNFOLLOWED}; }
+    if (!reloc.has(r.kind, reloc.PC) || reloc.has(r.kind, reloc.GOT)) { ret Aim.refused{UNFOLLOWED}; }
+    if (!sel r.target.symbol)                                         { ret Aim.refused{UNFOLLOWED}; }
+    val sym: *mink_object.Symbol = mink_object.symbol_at(rd.object, r.target.symbol);
+    if (sel sym.fallback.some)                         { ret Aim.refused{UNFOLLOWED}; }
+    if (sel sym.def.undefined || sel sym.def.absolute) { ret Aim.leaves{}; }
+    if (!sel sym.def.placed)                           { ret Aim.refused{UNFOLLOWED}; }
+    val home: mink_object.Place = sym.def.placed;
+    if (home.section.index != rd.place.section.index) { ret Aim.refused{ELSEWHERE}; }
+
+    val addend: i64 = r.addend - build_encode.bias(ins.inst.row, ins.len, k::usize, off, r.kind);
+    val to:     i64 = home.offset:~i64 + addend - rd.place.offset:~i64;
+    if (to < 0 || to >= rd.body.bytes.len::i64) { ret Aim.leaves{}; }
+    ret Aim.inside{to::usize};
+}
+
+# the jump `ins` at `at` written going to `to` through operand `k`, in the bytes and in `ins`, false where its field
+# does not hold the distance
+fun sent(rd: *Reading, at: usize, ins: *codec.Decoded, k: u8, to: usize) res[bool, A.Error] {
+    var from: usize = at;
+    if (operand.anchor_of(?ins.inst.row.operands.at[k]) == operand.END) { from = from + ins.len; }
+    val held:     operand.Value = ins.inst.values[k];
+    val relative: bool          = sel held.relative;
+    if (!relative) { ret res[bool, A.Error].ok{false}; }
+    ins.inst.values[k] = operand.Value.relative{to::i64 - from::i64};
+
+    vector.truncate[field.Fixup](?rd.fixups, 0);
+    val err_written: err[field.Refusal] = codec.rewrite(rd.set.codec, rd.ctx, ?ins.inst, ?rd.body.bytes, at, ins.len, ?rd.fixups);
+    if (sel err_written.err) {
+        if (sel err_written.err.cause.memory) { ret res[bool, A.Error].err{err_written.err.cause.memory}; }
+        ret res[bool, A.Error].ok{false};
+    }
+    ret res[bool, A.Error].ok{true};
+}
+
+# a site added for each operand of `ins` at `at` that `filled` states a relocation fills, named as the operand of the
+# instruction as written, its jump target `target` leaving the function where `leaves`, false for one no operand written
+# carries
+fun sited(rd: *Reading, at: usize, ins: *codec.Decoded, filled: *[operand.MAX_OPERANDS]bool, target: u8, leaves: bool) res[bool, A.Error] {
+    var written: [operand.MAX_OPERANDS]u8;
+    compress.written(rd.set.codec, rd.set.compress, ?rd.expanded, rd.set.relax, rd.ctx, ?ins.inst, ?written[0]);
+    var k: u32 = 0;
+    for (k < ins.inst.count) {
+        if (filled[0][k]) {
+            var op: u32 = 0;
+            for (op < operand.MAX_OPERANDS && written[op] != k::u8) { op = op + 1; }
+            if (op == operand.MAX_OPERANDS) { ret res[bool, A.Error].ok{false}; }
+            val site:       Site                = Site{at: at::u64, operand: op::u8, leaves: leaves && k == target, fixup: operand.NO_FIXUP, symbol: operand.NO_SYMBOL, addend: 0, partner: 0, constant: false};
+            val res_pushed: res[usize, A.Error] = vector.push[Site](?rd.body.sites, site);
+            if (sel res_pushed.err) { ret res[bool, A.Error].err{res_pushed.err}; }
+        }
+        k = k + 1;
+    }
+    ret res[bool, A.Error].ok{true};
+}

@@ -57,12 +57,27 @@ A `--private` offset may be negative, as `-16:16`, and its length is never
 An access the walk cannot place, as a load through a pointer parameter, reads
 a secret unless an `--access` seed says it reads public data.
 
+The function is read with its relocations, since a field the link fills holds
+nothing yet:
+
+- a jump whose relocation names a place in the function goes there
+- a jump to a symbol the object does not define, or to a place of the
+  function's section outside it, leaves the function, as a tail call
+- a jump into another section is unread, since that code may be more of the
+  function, as a cold part laid out apart is, and the walk does not read it.
+  so is one to a weak external, whose fallback the link may choose
+- any other field a relocation patches is no value the walk knows, so an
+  access through it is one the walk cannot place
+
+A relocation no operand of the instruction it lies in takes leaves the
+function unread.
+
 | outcome            | output                                                  | exit |
 |--------------------|---------------------------------------------------------|------|
 | clear              | a `verified <symbol>` result on stdout                  | 0    |
 | unguaranteed       | a `warning[walk.unguaranteed]` and a `verified <symbol>` result | 0 |
 | refused            | `error[walk.refused] <why>` and `@ <file>, <symbol> + <offset>`, then a `failed <symbol>` result | 1 |
-| unread             | `error[walk.unread] <why>` at the offset no row decodes, then a `failed <symbol>` result | 1 |
+| unread             | `error[walk.unread] <why>` at the offset the walk stops at, then a `failed <symbol>` result | 1 |
 
 A result names the function, then the target, the object, the warnings and the
 time, as every command's does (see [command line](command-line.md#output)).
