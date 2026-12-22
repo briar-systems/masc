@@ -60,10 +60,10 @@ a secret unless an `--access` seed says it reads public data.
 The function is read with its relocations, since a field the link fills holds
 nothing yet:
 
-- a jump whose relocation names a place in the function goes there
-- a jump to a symbol the object does not define, or to a place of the
+- a direct jump whose relocation names a place in the function goes there
+- one to a symbol the object does not define, or to a place of the
   function's section outside it, leaves the function, as a tail call
-- a jump into another section is unread, since that code may be more of the
+- one into another section is unread, since that code may be more of the
   function, as a cold part laid out apart is, and the walk does not read it.
   so is one to a weak external, whose fallback the link may choose
 - any other field a relocation patches is no value the walk knows, so an
