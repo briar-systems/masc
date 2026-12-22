@@ -73,6 +73,7 @@ before any other byte is that byte. A string takes the same escapes and also
 An operand or datum may be an expression of terms joined by binary operators,
 with unary `-`, `+`, `~` and `!` and parentheses. A term is a number, a
 character, a name, a numbered label reference or a relocation specifier.
+A term nests in at most 256 unary operators and parentheses.
 
 | precedence | operators                                    |
 |------------|----------------------------------------------|
