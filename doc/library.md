@@ -24,7 +24,7 @@ grows by new calls and never by changing these.
 | `masc.build.state`   | the builder's state record, its sections, fragments, labels and records |
 | `masc.build.stats`   | what a builder measures of its work when asked                       |
 | `masc.build.trait`   | the traits an object states, from the source and its instructions    |
-| `masc.emit`          | code one instruction at a time by row and operands: `start`, an operand call per kind, `put`, and `sequence` for a pair under one relocation |
+| `masc.emit`          | code one instruction at a time, an `Instruction` the caller fills with a row and its operand values: `put`, and `sequence` for a pair under one relocation, both checking it as it is written |
 | `masc.emit.cfi`      | call frame facts as calls on the builder                             |
 | `masc.emit.line`     | line facts: a file table and one location per run of instructions    |
 | `masc.emit.listing`  | the builder's listing, source text that assembles alone to the same object |
