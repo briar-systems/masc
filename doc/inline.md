@@ -57,6 +57,11 @@ the 32 xmm registers of avx-512 is placed in xmm0 to xmm15 for the legacy
 it further until all admit it, and the consumer places it within what it
 settled at, as `placed_as` answers and `holds` checks.
 
+A memory operand is read at an address of a register alone, which every row
+takes. An address with a displacement a row's form cannot hold is refused by
+`encode`, so a consumer asks `admits` once the displacement is known, and
+forms an address the block does not take in a register first.
+
 ## The inline command
 
 ```
