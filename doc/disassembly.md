@@ -114,12 +114,16 @@ silently:
 note[disasm.unwritten] the text does not state trait riscv-arch rv64i2p1_m2p0_a2p1_f2p2_d2p2_c2p0_zicsr2p0_zifencei2p0_zmmul1p0_zaamo1p0_zalrsc1p0_zca1p0_zcd1p0, which the selection --isa names gives the assembler again (a.o)
 ```
 
+A link directive the object carries, as COFF's `.drectve` or ELF's `.deplibs`
+states a library to link or a symbol to export, is noted alike, a line each.
+Only a warning has a spelling.
+
 `-q` drops these notes. What the text cannot state at all is refused with
 `disasm.refused`, naming the section and offset, with nothing printed: a
 group that is no comdat group or whose signature is empty, a link-order
 owner no name reads back to, note records, index entries, a version record,
-a relocation that subtracts a symbol, a call frame record no `.cfi_*` line states and a
-significant address of a section symbol or a nameless one.
+a relocation that subtracts a symbol, a call frame record no `.cfi_*` line
+states and a significant address of a section symbol or a nameless one.
 
 A copy of a merged definition whose identity the object holds by its symbol
 rather than by a section's group, as on Mach-O, is stated by `.copy name,
@@ -131,8 +135,8 @@ A warning an ELF object hands the link prints as the `.gnu.warning` section
 that states it, after the other sections.
 
 Line records are restated as `.file` and `.loc` lines, a `.loc` before the
-instruction or data its row starts at, and a relocation of
-the table they make names it by its section, as `.long .debug_line`. Call
+instruction or data its row starts at, and a relocation of the table they make
+names it by its section, as `.long .debug_line`. Call
 frame records are restated as `.cfi_*` lines: `.cfi_startproc` right after
 the label of the function where its frame begins, its `.cfi_personality`,
 `.cfi_lsda` and `.cfi_signal_frame`, each rule as its directive before the
