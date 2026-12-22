@@ -117,7 +117,8 @@ rule as its directive before the statement it takes effect at, and
 `.cfi_sections`. what the text cannot
 state is refused, naming the section and offset, with the output left as it
 was: a line sequence the `.loc` lines cannot state, a frame that does not
-begin from the set's starting rules, a frame rule no directive states,
+begin from the set's starting rules, a rule at an offset the set's alignment
+factors do not divide, a frame rule no directive states,
 frames that overlap, a frame on a format whose unwind table no call frame
 directive states, a group that is no comdat
 group, a link-order owner no name reads back to, a note record held apart

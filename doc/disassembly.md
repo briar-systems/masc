@@ -50,7 +50,9 @@ $ masc assemble b2.s -t linux-x86_64 -o b2.o -q
 ```
 
 `b.o` and `b2.o` hold the same section bytes and the same relocations. The
-order of the symbols in the symbol table may differ.
+order of the symbols in the symbol table may differ, and line tables and call
+frame tables, which the text states by their records, may encode the same
+records otherwise.
 
 The code is decoded under the target's selection and state, which the flags
 give, not under what the source said. A source that widened its selection
@@ -131,13 +133,17 @@ function where its frame begins, its `.cfi_personality`, `.cfi_lsda` and
 takes effect at, and `.cfi_endproc` where the frame ends. The tables the
 object names are restated by `.cfi_sections`. A frame whose function has a
 section symbol's or a nameless symbol's place is named by a label the
-disassembler states there, as a relocation is. Refused are a frame whose
-starting rules are not the ones the set begins every `.cfi_startproc`
-from, a rule no directive states (an offset that scales, a save narrower
-than the register's natural width, a prologue or epilogue mark), frames
-that overlap, a pointer no label names, and frames on a format whose
-unwind table is no call frame table. Windows unwind data prints as the
-`.xdata` and `.pdata` sections' bytes and their `.reloc` lines.
+disassembler states there, as a relocation is. The text states each frame's
+rules, not the bytes of its table: the alignment factors a compiler encoded
+them in, as LLVM's data factor of -8 on riscv64, are not restated, and the
+reassembled table states the same rules in the set's own. Refused are a frame
+whose starting rules are not the ones the set begins every `.cfi_startproc`
+from, a rule the set's factors do not divide, a rule no directive states (an
+offset that scales, a save narrower than the register's natural width, a
+prologue or epilogue mark), frames that overlap, a pointer no label names,
+and frames on a format whose unwind table is no call frame table. Windows
+unwind data prints as the `.xdata` and `.pdata` sections' bytes and their
+`.reloc` lines.
 
 A later section of a name already entered is opened apart by the dialect's
 unique number on ELF, as `.section .text.hot, "ax", @progbits, unique, 1`,
