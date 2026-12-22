@@ -114,8 +114,15 @@ directive binds it otherwise:
 | `.def name`, `.scl n`, `.type n`, `.endef` | a COFF symbol's class and type      |
 | `.set name, expr`, `.equ name, expr` | equate a name to a value or symbol        |
 | `.comm name, size, align`      | common storage                                  |
-| `.lcomm name, size, align`     | local storage in `.bss`                          |
+| `.lcomm name, size, align`     | local storage in the zeroed section `.bss` enters |
 | `.weak_anti_dep name`          | a weak external searched as an anti-dependency (COFF), its fallback the name's `.set` |
+
+The third operand of `.comm` and `.lcomm` states the alignment, and the
+format says what it counts. On ELF it is the boundary in bytes, so `16` aligns
+to 16 bytes. On Mach-O it is the power of two of the boundary, so `4` aligns to
+16 bytes. On COFF `.comm` takes a power of two and `.lcomm` takes bytes. With
+none stated the storage is aligned to the largest power of two not above its
+size, at most 16 bytes. Local storage is a data object of its stated size.
 
 COFF reads `.scl` 2 (external) and 3 (static) and `.type` 32 (function) and 0
 (none). Mach-O holds no symbol kind or size, so its text states neither.
