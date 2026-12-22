@@ -1,0 +1,227 @@
+# the relaxation and inversion of the x86 jumps, written as gen_relax and gen_invert
+#
+# a jump with an 8-bit target relaxes to its instruction's wider target, and a conditional jump's inverse is the row of
+# its negated condition the inverses topic names.
+
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_equals;
+
+use A: std.allocator;
+use std.collections.vector;
+
+use gen.diag;
+use gen.emit;
+use gen.isa.x86.forms;
+use gen.isa.x86.rows;
+use gen.isa.x86.tables.emission;
+use gen.isa.x86.tables.emitted;
+use gen.lines;
+use gen.overlay;
+use gen.set;
+
+# the refusals of the emission
+pub val TWO_LONGER:  str = "two rows of a jump's instruction have its longer target at one width";
+pub val BAD_INVERSE: str = "inverses line is not `<ICLASS> | to=<ICLASS>`, twice states an iclass or names one with no row";
+pub val NO_INVERSE:  str = "a row the inverses topic names is no lone target or has no one row of its inverse at its width";
+
+# the overlay topic that names each jump's inverse
+pub val INVERSES_TOPIC: str = "inverses";
+
+# whether the one operand of `r` is a target, the bits of it into `bits`
+fun relative_only(r: *rows.Row, bits: *u8) bool {
+    if (r.form.operands.len != 1 || r.form.operands.data[0].what != forms.RELATIVE) { ret false; }
+    @bits = r.form.operands.data[0].taken.bits;
+    ret true;
+}
+
+# the row of `r`'s instruction whose one operand is a target of `bits` bits at mode `mode`, its index among the rows
+# into `out`, NO_LONGER for no row, and a refusal for two
+fun longer_at(in: *emission.Input, r: *rows.Row, mode: u8, bits: u8, out: *u32) err[diag.Refusal] {
+    @out = NO_LONGER;
+    var i: usize = 0;
+    for (i < in.rows.len) {
+        val o:    *rows.Row = in.rows.data[i];
+        var held: u8        = 0;
+        if (o != r && str_equals(o.ins.iclass, r.ins.iclass) && ((o.modes >> mode) & 1) != 0 && relative_only(o, ?held) && held == bits) {
+            if (@out != NO_LONGER) { ret err[diag.Refusal].err{diag.refusal(nil, 0, TWO_LONGER, r.key)}; }
+            @out = i::u32;
+        }
+        i = i + 1;
+    }
+    ret err[diag.Refusal].ok{};
+}
+
+val NO_LONGER: u32 = 0xFFFF_FFFF;
+
+# the relaxation table: each row whose one operand is an 8-bit target, jmp's and jcc's, becomes the row of its
+# instruction whose target is as wide as the code's operand size at each width it is one at, rel16 in 16-bit code and
+# rel32 in 32- and 64-bit code, as llvm-mc 23.1.1 relaxes a jump whose target is out of range or another section's or
+# undefined (X86AsmBackend relaxInstruction, Intel SDM 325462-093US Vol 2A JMP, Jcc). a row with no wider row, as
+# loop's and jcxz's, is not relaxed
+pub fun relax_table(c: *set.Context, a: *A.Allocator, in: *emission.Input) err[diag.Refusal] {
+    val res_opened: res[*emit.File, diag.Refusal] = set.table(c, "relax");
+    if (sel res_opened.err) { ret err[diag.Refusal].err{res_opened.err}; }
+    val f: *emit.File = res_opened.ok;
+    emit.uses(f, "masc.core.index");
+    emit.uses(f, "masc.core.relax");
+    var sources: emit.Pool   = emit.pool(f, "relax.Source");
+    var steps:   emit.Pool   = emit.pool(f, "relax.Step");
+    var forms_p: emit.Pool   = emit.pool(f, "relax.Steps");
+    val table:   *emit.Array = emit.array(f, "relax.Relaxation");
+    val keyed:   *emit.Array = emit.keyed(f, "index.Entry");
+    var target:  emit.Value  = emit.Value.variant{emit.bare(f, "relax.Source.target")};
+    val held:    u32         = emit.pooled(f, ?sources, ?target, 1);
+    var count:   u32         = 0;
+    var i:       usize       = 0;
+    for (i < in.rows.len) {
+        val r:    *rows.Row = in.rows.data[i];
+        var bits: u8        = 0;
+        if (relative_only(r, ?bits) && bits == 8) {
+            var each: vector.Vector[emit.Value] = vector.init[emit.Value](a);
+            var last: u32                       = NO_LONGER;
+            var mode: u8                        = 0;
+            for (mode < 3) {
+                if (((r.modes >> mode) & 1) != 0) {
+                    var wide: u8 = 32;
+                    if (mode == 0) { wide = 16; }
+                    var longer:        u32               = NO_LONGER;
+                    val err_longer_at: err[diag.Refusal] = longer_at(in, r, mode, wide, ?longer);
+                    if (sel err_longer_at.err) { ret err_longer_at; }
+                    if (longer != NO_LONGER && longer != last) {
+                        val st: *emit.Record = emit.record(f, "relax.Step");
+                        emit.member(f, st, "row", emitted.number(longer::i64));
+                        emit.member(f, st, "values", emit.span(f, "relax.Sources", "SOURCES", held, 1));
+                        var one:  emit.Value = emitted.rec_value(st);
+                        val at:   u32        = emit.pooled(f, ?steps, ?one, 1);
+                        var form: emit.Value = emit.span(f, "relax.Steps", "STEPS", at, 1);
+                        if (!emission.pushed(vector.push[emit.Value](?each, form))) { ret err[diag.Refusal].err{emission.memory(r.key)}; }
+                        last = longer;
+                    }
+                }
+                mode = mode + 1;
+            }
+            if (each.len > 0) {
+                val rx: *emit.Record = emit.record(f, "relax.Relaxation");
+                emit.member(f, rx, "row", emitted.number(i::i64));
+                emit.member(f, rx, "operand", emitted.number(0));
+                emit.member(f, rx, "forms", emit.span(f, "relax.Forms", "FORMS", emit.pooled(f, ?forms_p, each.data, each.len::u32), each.len::u32));
+                emit.item(f, table, emitted.rec_value(rx));
+                val entry: *emit.Record = emit.record(f, "index.Entry");
+                emit.member(f, entry, "key", emit.Value.text{r.key});
+                emit.member(f, entry, "row", emitted.number(count::i64));
+                emit.entry(f, keyed, r.key, emitted.rec_value(entry));
+                count = count + 1;
+            }
+        }
+        i = i + 1;
+    }
+    emit.declare(f, "SOURCES", nil, emit.Value.array{sources.array});
+    emit.declare(f, "STEPS", nil, emit.Value.array{steps.array});
+    emit.declare(f, "FORMS", nil, emit.Value.array{forms_p.array});
+    emit.declare(f, "RELAXATION_KEYS", nil, emit.Value.array{keyed});
+    emit.declare(f, "RELAXATION_ROWS", nil, emit.Value.array{table});
+    val all: *emit.Record = emit.record(f, "relax.Relaxations");
+    emit.member(f, all, "at", emit.element(f, "RELAXATION_ROWS", 0));
+    emit.member(f, all, "len", emitted.number(count::i64));
+    emit.member(f, all, "keys", emit.span(f, "index.Index", "RELAXATION_KEYS", 0, count));
+    emit.declare(f, "RELAXATIONS", "relax.Relaxations", emitted.rec_value(all));
+    ret err[diag.Refusal].ok{};
+}
+
+# the iclass the inverses line of `iclass` names its inverse, none for an iclass no line names
+fun inverse_of(lines: *vector.Vector[overlay.Line], iclass: str) opt[str] {
+    var i: usize = 0;
+    for (i < lines.len) {
+        if (str_equals(lines.data[i].fact.key, iclass)) { ret overlay.value(?lines.data[i].ws, "to"); }
+        i = i + 1;
+    }
+    ret opt[str].none{};
+}
+
+# the inversion table: each row of a conditional jump's iclass the inverses topic names, whose one operand is a target,
+# inverts to the row of the iclass it names with a target as wide at the same widths and operand size, its target the
+# same. x86 states the condition in the opcode, tttn's n bit negating it (Intel SDM 325462-093US Vol 2 B.1.4.7), so
+# an inverse is another row. a row no line names, as jcxz's and loop's, has no inverse
+pub fun invert_table(c: *set.Context, a: *A.Allocator, in: *emission.Input) err[diag.Refusal] {
+    val err_checked: err[diag.Refusal] = overlay.check(in.inverses, nil, overlay.unstated);
+    if (sel err_checked.err) { ret err_checked; }
+    var lines: vector.Vector[overlay.Line] = vector.init[overlay.Line](a);
+    var i:     usize                       = 0;
+    for (i < in.inverses.facts.len) {
+        var l:        overlay.Line;
+        val err_line: err[diag.Refusal] = overlay.line(a, ?in.inverses.facts.data[i], ?l);
+        if (sel err_line.err) { ret err_line; }
+        val opt_value: opt[str] = overlay.value(?l.ws, "to");
+        if (l.key.len != 1 || l.ws.len != 1 || sel opt_value.none) { ret overlay.reject(?l, BAD_INVERSE, l.fact.key); }
+        val opt_twice: opt[str] = inverse_of(?lines, l.fact.key);
+        if (sel opt_twice.some) { ret overlay.reject(?l, BAD_INVERSE, l.fact.key); }
+        var named: bool  = false;
+        var k:     usize = 0;
+        for (k < in.rows.len && !named) {
+            named = str_equals(in.rows.data[k].ins.iclass, l.fact.key);
+            k     = k + 1;
+        }
+        if (!named)                                                 { ret overlay.reject(?l, BAD_INVERSE, l.fact.key); }
+        if (!emission.pushed(vector.push[overlay.Line](?lines, l))) { ret err[diag.Refusal].err{emission.memory(l.fact.key)}; }
+        i = i + 1;
+    }
+    val res_opened: res[*emit.File, diag.Refusal] = set.table(c, "invert");
+    if (sel res_opened.err) { ret err[diag.Refusal].err{res_opened.err}; }
+    val f: *emit.File = res_opened.ok;
+    emit.uses(f, "masc.core.index");
+    emit.uses(f, "masc.core.invert");
+    var sources: emit.Pool   = emit.pool(f, "invert.Source");
+    val table:   *emit.Array = emit.array(f, "invert.Inversion");
+    val keyed:   *emit.Array = emit.keyed(f, "index.Entry");
+    var same:    emit.Value  = emitted.variant(f, "invert.Source.operand", emitted.number(0));
+    val held:    u32         = emit.pooled(f, ?sources, ?same, 1);
+    var count:   u32         = 0;
+    i = 0;
+    for (i < in.rows.len) {
+        val r:              *rows.Row = in.rows.data[i];
+        val opt_inverse_of: opt[str]  = inverse_of(?lines, r.ins.iclass);
+        if (sel opt_inverse_of.some) {
+            var bits: u8 = 0;
+            if (!relative_only(r, ?bits)) { ret err[diag.Refusal].err{diag.refusal(nil, 0, NO_INVERSE, r.key)}; }
+            var found: u32   = NO_LONGER;
+            var k:     usize = 0;
+            for (k < in.rows.len) {
+                val o:    *rows.Row = in.rows.data[k];
+                var wide: u8        = 0;
+                if (str_equals(o.ins.iclass, opt_inverse_of.some) && o.modes == r.modes && o.size == r.size && relative_only(o, ?wide) && wide == bits) {
+                    if (found != NO_LONGER) { ret err[diag.Refusal].err{diag.refusal(nil, 0, NO_INVERSE, r.key)}; }
+                    found = k::u32;
+                }
+                k = k + 1;
+            }
+            if (found == NO_LONGER) { ret err[diag.Refusal].err{diag.refusal(nil, 0, NO_INVERSE, r.key)}; }
+            val inv: *emit.Record = emit.record(f, "invert.Inversion");
+            emit.member(f, inv, "row", emitted.number(i::i64));
+            emit.member(f, inv, "inverse", emitted.number(found::i64));
+            emit.member(f, inv, "values", emit.span(f, "invert.Sources", "SOURCES", held, 1));
+            emit.item(f, table, emitted.rec_value(inv));
+            val entry: *emit.Record = emit.record(f, "index.Entry");
+            emit.member(f, entry, "key", emit.Value.text{r.key});
+            emit.member(f, entry, "row", emitted.number(count::i64));
+            emit.entry(f, keyed, r.key, emitted.rec_value(entry));
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    emit.declare(f, "SOURCES", nil, emit.Value.array{sources.array});
+    emit.declare(f, "INVERSION_KEYS", nil, emit.Value.array{keyed});
+    emit.declare(f, "INVERSION_ROWS", nil, emit.Value.array{table});
+    val all: *emit.Record = emit.record(f, "invert.Inversions");
+    emit.member(f, all, "at", emit.element(f, "INVERSION_ROWS", 0));
+    emit.member(f, all, "len", emitted.number(count::i64));
+    emit.member(f, all, "keys", emit.span(f, "index.Index", "INVERSION_KEYS", 0, count));
+    emit.declare(f, "INVERSIONS", "invert.Inversions", emitted.rec_value(all));
+    ret err[diag.Refusal].ok{};
+}

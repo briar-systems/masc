@@ -1,0 +1,248 @@
+# the encoding of an x86 row: its opcode record and the fields its operands lie in
+#
+# a row holds one opcode record (masc.isa.x86.opcode.Opcode) for all its fields, so rows of the same fields share them:
+# the head kind's prefixes, rex or rex2 and opcode, ModRM's or an a0 to a3 move's address, and a unit per immediate or
+# target.
+
+use std.types.size.usize;
+use std.types.string.str;
+
+use A: std.allocator;
+use std.collections.vector;
+
+use x86_opcode: masc.isa.x86.opcode;
+
+use gen.emit;
+use gen.isa.x86.forms;
+use gen.isa.x86.rows;
+use gen.isa.x86.tables.emission;
+use gen.isa.x86.tables.emitted;
+use gen.isa.x86.tables.pools;
+
+# the flags of `r` as masc.isa.x86.opcode names them
+fun flag_names(f: *emit.File, flags: u16) emit.Value {
+    if (flags == 0) { ret emitted.number(0); }
+    val names: [15]str = [15]str{"x86_opcode.DEFAULT_64", "x86_opcode.IMMUNE_66", "x86_opcode.NO_REX2", "x86_opcode.REFINED_W", "x86_opcode.LOAD", "x86_opcode.STORE", "x86_opcode.LOCKED", "x86_opcode.W1", "x86_opcode.WIG", "x86_opcode.ND", "x86_opcode.NF", "x86_opcode.MANDATORY", "x86_opcode.SIBMEM", "x86_opcode.REX2", "x86_opcode.YIELDS"};
+    val bits:  [15]u16 = [15]u16{x86_opcode.DEFAULT_64, x86_opcode.IMMUNE_66, x86_opcode.NO_REX2, x86_opcode.REFINED_W, x86_opcode.LOAD, x86_opcode.STORE, x86_opcode.LOCKED, x86_opcode.W1, x86_opcode.WIG, x86_opcode.ND, x86_opcode.NF, x86_opcode.MANDATORY, x86_opcode.SIBMEM, x86_opcode.REX2, x86_opcode.YIELDS};
+    var out:   str     = nil;
+    var k:     u32     = 0;
+    for (k < 15) {
+        if ((flags & bits[k]) != 0) {
+            if (out == nil) { out = names[k]; }
+            or              { out = emit.concat(f, out, emit.concat(f, " | ", names[k])); }
+        }
+        k = k + 1;
+    }
+    ret emitted.name(out);
+}
+
+fun size_name(size: u8) str {
+    if (size == x86_opcode.O16) { ret "x86_opcode.O16"; }
+    if (size == x86_opcode.O32) { ret "x86_opcode.O32"; }
+    if (size == x86_opcode.O64) { ret "x86_opcode.O64"; }
+    ret "x86_opcode.NO_SIZE";
+}
+
+fun address_name(address: u8) str {
+    if (address == x86_opcode.A16) { ret "x86_opcode.A16"; }
+    if (address == x86_opcode.A32) { ret "x86_opcode.A32"; }
+    if (address == x86_opcode.A64) { ret "x86_opcode.A64"; }
+    ret "x86_opcode.NO_ADDRESS";
+}
+
+fun space_name(space: u8) str {
+    if (space == forms.VEX)  { ret "x86_opcode.VEX"; }
+    if (space == forms.EVEX) { ret "x86_opcode.EVEX"; }
+    if (space == forms.XOP)  { ret "x86_opcode.XOP"; }
+    ret "x86_opcode.LEGACY";
+}
+
+fun simd_name(simd: u8) str {
+    if (simd == x86_opcode.P66) { ret "x86_opcode.P66"; }
+    if (simd == x86_opcode.PF3) { ret "x86_opcode.PF3"; }
+    if (simd == x86_opcode.PF2) { ret "x86_opcode.PF2"; }
+    ret "x86_opcode.NO_SIMD";
+}
+
+fun length_name(length: u8) str {
+    if (length == x86_opcode.L128) { ret "x86_opcode.L128"; }
+    if (length == x86_opcode.L256) { ret "x86_opcode.L256"; }
+    if (length == x86_opcode.L512) { ret "x86_opcode.L512"; }
+    ret "x86_opcode.LIG";
+}
+
+fun digit_value(digit: u8) emit.Value {
+    if (digit == forms.NO_DIGIT) { ret emitted.name("x86_opcode.NO_DIGIT"); }
+    ret emitted.number(digit::i64);
+}
+
+# the memory operand of `r` the segment and address-size prefixes apply to: ModRM's, an a0 to a3 move's address, or the
+# string memory a segment override applies to, else its first, field.NO_OPERAND for none
+fun memory_of(r: *rows.Row) u8 {
+    var first: u8    = 0xFF;
+    var i:     usize = 0;
+    for (i < r.form.operands.len) {
+        val o: *forms.Operand = ?r.form.operands.data[i];
+        if (o.what == forms.MEMORY || o.what == forms.AGEN || o.what == forms.MOFFS) { ret i::u8; }
+        if (o.what == forms.STRING) {
+            if (o.overrides)   { ret i::u8; }
+            if (first == 0xFF) { first = i::u8; }
+        }
+        i = i + 1;
+    }
+    ret first;
+}
+
+# the power of two the evex disp8 of `r` is scaled by: its memory access's bytes, NELEM elements of ELEMENT_SIZE bits
+# (Intel SDM 325462-093US Vol 2A 2.7.5, XED's NELEM and ELEMENT_SIZE), 0 outside the evex space or for an access of no
+# elements, as apx's promoted legacy rows
+fun disp8_of(r: *rows.Row) u8 {
+    if (r.space != forms.EVEX || !r.form.memory || r.form.element == 0 || r.form.nelem == 0) { ret 0; }
+    ret emission.log2(r.form.nelem * r.form.element / 8);
+}
+
+# the power of two of the bytes of the element a broadcast of `r` repeats, 0 for a row of no broadcast
+fun element_of(r: *rows.Row) u8 {
+    var i: usize = 0;
+    for (i < r.form.operands.len) {
+        if (r.form.operands.data[i].what == forms.MEMORY && r.form.operands.data[i].broadcast) { ret emission.log2(r.form.element / 8); }
+        i = i + 1;
+    }
+    ret 0;
+}
+
+# the opcode record of `r` in OPCODES
+pub fun opcode_record(p: *pools.Pools, r: *rows.Row) {
+    val f: *emit.File   = p.f;
+    val o: *emit.Record = emit.record(f, "x86_opcode.Opcode");
+    emit.member(f, o, "space", emitted.name(space_name(r.space)));
+    emit.member(f, o, "map", emitted.number(r.form.map::i64));
+    emit.member(f, o, "byte", emit.Value.hex{r.form.opcode::u64});
+    emit.member(f, o, "simd", emitted.name(simd_name(r.reading.simd)));
+    emit.member(f, o, "size", emitted.name(size_name(r.size)));
+    emit.member(f, o, "address", emitted.name(address_name(r.address)));
+    emit.member(f, o, "flags", flag_names(f, r.flags));
+    # an operand in ModRM.reg or rm is the register its digit's fixed bits leave it, which its numbers hold
+    val reg: u8 = emission.placed(r, forms.REG);
+    emit.member(f, o, "reg", emitted.index(reg));
+    if (reg != 0xFF)                          { emit.member(f, o, "digit", emitted.name("x86_opcode.NO_DIGIT")); }
+    or                                        { emit.member(f, o, "digit", digit_value(r.form.digit)); }
+    if (emission.placed(r, forms.RM) != 0xFF) { emit.member(f, o, "rmdigit", emitted.name("x86_opcode.NO_DIGIT")); }
+    or                                        { emit.member(f, o, "rmdigit", digit_value(r.reading.rmdigit)); }
+    if (r.reading.scc == x86_opcode.NO_SCC)   { emit.member(f, o, "scc", emitted.name("x86_opcode.NO_SCC")); }
+    or                                        { emit.member(f, o, "scc", emitted.number(r.reading.scc::i64)); }
+    var rm:  u8 = emission.placed(r, forms.RM);
+    val mem: u8 = memory_of(r);
+    if (mem != 0xFF && r.form.modrm && !r.form.direct) { rm = mem; }
+    emit.member(f, o, "rm", emitted.index(rm));
+    emit.member(f, o, "opreg", emitted.index(emission.placed(r, forms.LOW)));
+    emit.member(f, o, "memory", emitted.index(mem));
+    var vvvv: u8 = emission.placed(r, forms.VVVV);
+    if (vvvv == 0xFF) { vvvv = emission.operand_of(r, forms.DFV); }
+    emit.member(f, o, "vvvv", emitted.index(vvvv));
+    emit.member(f, o, "mask", emitted.index(emission.placed(r, forms.MASK)));
+    emit.member(f, o, "zeroing", emitted.index(emission.operand_of(r, forms.ZEROING)));
+    emit.member(f, o, "rounding", emitted.index(emission.operand_of(r, forms.ROUNDING)));
+    emit.member(f, o, "length", emitted.name(length_name(r.reading.length)));
+    emit.member(f, o, "disp8", emitted.number(disp8_of(r)::i64));
+    emit.member(f, o, "element", emitted.number(element_of(r)::i64));
+    emit.member(f, o, "twin", emitted.number(r.twin::i64));
+    emit.item(f, p.opcodes, emitted.rec_value(o));
+}
+
+fun field_value(p: *pools.Pools, kind: str, width: u8, slices: emit.Value, op: u8) emit.Value {
+    ret fixed_value(p, kind, width, slices, op, 0, 0);
+}
+
+# a field of `kind` whose unit holds `fixed` under `mask`
+fun fixed_value(p: *pools.Pools, kind: str, width: u8, slices: emit.Value, op: u8, fixed: u64, mask: u64) emit.Value {
+    val f: *emit.File   = p.f;
+    val x: *emit.Record = emit.record(f, "field.Field");
+    emit.member(f, x, "kind", emitted.name(kind));
+    emit.member(f, x, "width", emitted.number(width::i64));
+    emit.member(f, x, "fixed", emit.Value.hex{fixed});
+    emit.member(f, x, "mask", emit.Value.hex{mask});
+    emit.member(f, x, "slices", slices);
+    emit.member(f, x, "operand", emitted.index(op));
+    emit.member(f, x, "param", emit.Value.hex{0});
+    ret emitted.rec_value(x);
+}
+
+fun slice(f: *emit.File, op: usize, lo: u8, len: u8, at: u8) emit.Value {
+    val s: *emit.Record = emit.record(f, "field.Slice");
+    emit.member(f, s, "operand", emitted.number(op::i64));
+    emit.member(f, s, "part", emitted.name("field.NUMBER"));
+    emit.member(f, s, "lo", emitted.number(lo::i64));
+    emit.member(f, s, "len", emitted.number(len::i64));
+    emit.member(f, s, "at", emitted.number(at::i64));
+    emit.member(f, s, "invert", emitted.name("false"));
+    ret emitted.rec_value(s);
+}
+
+fun slices(p: *pools.Pools, items: *emit.Value, count: u32) emit.Value {
+    ret emit.span(p.f, "field.Slices", "SLICES", emit.pooled(p.f, ?p.slices, items, count), count);
+}
+
+# the order an operand's bits follow ModRM in: a displacement or address first, then the immediate, then a second
+# immediate, as enter's (Intel SDM 325462-093US Vol 2A 2.1), or 3 for an operand of no bits of its own
+fun unit_order(o: *forms.Operand) u8 {
+    if (o.what == forms.RELATIVE || o.what == forms.POINTER) { ret 0; }
+    if (o.what != forms.IMM)                                 { ret 3; }
+    if (o.taken.use == forms.SECOND)                         { ret 2; }
+    ret 1;
+}
+
+# the fields of `r`, the opcode record at `at`: its head, its ModRM or address, a string kind per string memory
+# operand, 3dnow's suffix, and a unit per immediate, target or pointer in the order they follow, vex's /is4 register one
+# unit with the immediate nibble below it
+pub fun fields_of(p: *pools.Pools, a: *A.Allocator, r: *rows.Row, at: u32) emit.Value {
+    val f:   *emit.File                = p.f;
+    var all: vector.Vector[emit.Value] = vector.init[emit.Value](a);
+    vector.push[emit.Value](?all, field_value(p, "x86_field.HEAD_KIND", 0, emitted.name("field.NO_SLICES"), 0xFF));
+    if (r.form.modrm) { vector.push[emit.Value](?all, field_value(p, "x86_field.MODRM_KIND", 0, emitted.name("field.NO_SLICES"), 0xFF)); }
+    var i: usize = 0;
+    for (i < r.form.operands.len) {
+        val o: *forms.Operand = ?r.form.operands.data[i];
+        if (o.what == forms.MOFFS)  { vector.push[emit.Value](?all, field_value(p, "x86_field.MOFFS_KIND", 0, emitted.name("field.NO_SLICES"), i::u8)); }
+        if (o.what == forms.STRING) { vector.push[emit.Value](?all, field_value(p, "x86_field.STRING_KIND", 0, emitted.name("field.NO_SLICES"), i::u8)); }
+        i = i + 1;
+    }
+    if (r.form.map == forms.NOW_MAP) {
+        vector.push[emit.Value](?all, fixed_value(p, "x86_field.UNIT_KIND", 8, emitted.name("field.NO_SLICES"), 0xFF, r.form.opcode::u64, 0xFF));
+    }
+    val is4:   u8 = emission.placed(r, forms.IS4);
+    var order: u8 = 0;
+    for (order < 3) {
+        i = 0;
+        for (i < r.form.operands.len) {
+            val o: *forms.Operand = ?r.form.operands.data[i];
+            if (unit_order(o) == order && !(is4 != 0xFF && o.what == forms.IMM && o.taken.bits == 4)) {
+                var one: [1]emit.Value = [1]emit.Value{slice(f, i, 0, o.taken.bits, 0)};
+                vector.push[emit.Value](?all, field_value(p, "x86_field.UNIT_KIND", o.taken.bits, slices(p, ?one[0], 1), 0xFF));
+            }
+            i = i + 1;
+        }
+        # /is4's register is imm8's high nibble, after every other immediate's bits, as no row has another
+        if (order == 1 && is4 != 0xFF) {
+            var two: [2]emit.Value;
+            var n:   u32 = 1;
+            two[0] = slice(f, is4::usize, 0, 4, 4);
+            i      = 0;
+            for (i < r.form.operands.len) {
+                val o: *forms.Operand = ?r.form.operands.data[i];
+                if (o.what == forms.IMM && o.taken.bits == 4) {
+                    two[1] = slice(f, i, 0, 4, 0);
+                    n      = 2;
+                }
+                i = i + 1;
+            }
+            vector.push[emit.Value](?all, field_value(p, "x86_field.UNIT_KIND", 8, slices(p, ?two[0], n), 0xFF));
+        }
+        order = order + 1;
+    }
+    val fields: *emit.Record = emit.record(f, "field.Fields");
+    emit.member(f, fields, "at", emit.element(f, "gen_encoding.FIELDS", emit.pooled(f, ?p.fields, all.data, all.len::u32)));
+    emit.member(f, fields, "len", emitted.number(all.len::i64));
+    emit.member(f, fields, "data", emit.element(f, "gen_encoding.OPCODES", at));
+    ret emitted.rec_value(fields);
+}

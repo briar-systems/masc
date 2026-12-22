@@ -1,0 +1,402 @@
+# the x86 rows written as gen_row and gen_row_index, over the pools of gen_operand, gen_encoding and gen_effect
+#
+# the rows and their requirements are gen_row's, and the pools they point into are modules of their own, the operands
+# with their classes, the fields and the rows' opcode records, and the effects, so no one object holds the whole catalog
+# and mach builds each apart (mach#4763, mach#4764). a row requires its ISA set's requirement at its width.
+
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+
+use A: std.allocator;
+use std.collections.map;
+use std.collections.vector;
+
+use masc.core.operand;
+use x86_opcode: masc.isa.x86.opcode;
+
+use gen.diag;
+use gen.emit;
+use gen.isa.x86.forms;
+use gen.isa.x86.rows;
+use gen.isa.x86.tables.effects;
+use gen.isa.x86.tables.emission;
+use gen.isa.x86.tables.emitted;
+use gen.isa.x86.tables.encodings;
+use gen.isa.x86.tables.pools;
+use gen.isa.x86.tables.shapes;
+use gen.set;
+
+# the refusals of the emission
+pub val NO_ATOM: str = "row requires an atom the x86 catalog does not name";
+
+# how many of an operand's values `o` of `r` takes: an opmask k1 to k7 that an absent one leaves unmasked, and `{z}`,
+# are optional
+fun quantity_of(o: *forms.Operand) str {
+    if (rows.optional(o)) { ret "operand.OPTIONAL"; }
+    ret "operand.ONE";
+}
+
+# the flags of `r`: whether encode writes it, and whether memory written with no size is the code width's, which an
+# instruction of 64-bit default operand size reads
+fun row_flags(r: *rows.Row) str {
+    var sized: bool  = false;
+    var i:     usize = 0;
+    for (r.form.df64 && i < r.form.operands.len) {
+        sized = sized || r.form.operands.data[i].what == forms.MEMORY;
+        i     = i + 1;
+    }
+
+    if (rows.decode_only(r)) {
+        if (sized) { ret "row.DECODE_ONLY | row.CODE_SIZED"; }
+        ret "row.DECODE_ONLY";
+    }
+    if (sized) { ret "row.CODE_SIZED"; }
+    ret "0";
+}
+
+# the constraints of `r`: each operand of its apart pairs kept from every later one it is paired with, as amx's
+# tdpbssd and vfcmaddcph, none for a row with no pair
+fun distinct_constraints(p: *pools.Pools, r: *rows.Row) emit.Value {
+    if (r.apart.len == 0) { ret emitted.name("constraint.NO_CONSTRAINTS"); }
+    val f:    *emit.File = p.f;
+    var keep: [16]emit.Value;
+    var n:    u32        = 0;
+    var i:    u32        = 0;
+    for (i < operand.MAX_OPERANDS) {
+        var later: [16]emit.Value;
+        var m:     u32 = 0;
+        var j:     u32 = i + 1;
+        for (j < operand.MAX_OPERANDS) {
+            var k: usize = 0;
+            for (k < r.apart.len) {
+                if (r.apart.data[k]::u32 == ((i << 8) | j)) {
+                    later[m] = side(f, j);
+                    m        = m + 1;
+                }
+                k = k + 1;
+            }
+            j = j + 1;
+        }
+        if (m > 0) {
+            val sides: emit.Value   = emit.span(f, "constraint.Sides", "SIDES", emit.pooled(f, ?p.sides, ?later[0], m), m);
+            val c:     *emit.Record = emit.record(f, "constraint.Constraint");
+            emit.member(f, c, "side", side(f, i));
+            emit.member(f, c, "against", emit.Value.variant{emit.variant(f, "constraint.Against.sides", sides)});
+            emit.member(f, c, "permit", emitted.name("constraint.DISJOINT"));
+            emit.member(f, c, "when", emitted.name("effect.NO_TERMS"));
+            keep[n] = emitted.rec_value(c);
+            n       = n + 1;
+        }
+        i = i + 1;
+    }
+    ret emit.span(f, "constraint.Constraints", "gen_constraint.CONSTRAINTS", emit.pooled(f, ?p.keeps, ?keep[0], n), n);
+}
+
+# the whole register of operand `op` as a constraint's side
+fun side(f: *emit.File, op: u32) emit.Value {
+    val s: *emit.Record = emit.record(f, "constraint.Side");
+    emit.member(f, s, "operand", emitted.number(op::i64));
+    emit.member(f, s, "part", emitted.name("constraint.WHOLE"));
+    ret emitted.rec_value(s);
+}
+
+# the requirement of `r`: each alternative of its ISA set's, or the one of none, at each width it is one at
+fun requirement_of(p: *pools.Pools, a: *A.Allocator, in: *emission.Input, r: *rows.Row) res[emit.Value, diag.Refusal] {
+    val f:         *emit.File                               = p.f;
+    val opt_found: opt[**vector.Vector[vector.Vector[str]]] = map.get[str, *vector.Vector[vector.Vector[str]]](?in.needs, ?r.set);
+    if (sel opt_found.none) { ret res[emit.Value, diag.Refusal].err{diag.refusal(r.ins.line.file, r.ins.line.number, rows.NO_SET, r.set)}; }
+    val alts:   *vector.Vector[vector.Vector[str]] = @opt_found.some;
+    val widths: [3]str                             = [3]str{"width=16", "width=32", "width=64"};
+    var run:    vector.Vector[emit.Value]          = vector.init[emit.Value](a);
+    var count:  usize                              = alts.len;
+    if (count == 0) { count = 1; }
+    var mode: u8 = 0;
+    for (mode < 3) {
+        if (((r.modes >> mode) & 1) != 0) {
+            var width: str = widths[mode];
+            if (!map.contains[str, u32](?in.atoms, ?width)) { ret res[emit.Value, diag.Refusal].err{diag.refusal(nil, 0, NO_ATOM, width)}; }
+            var k: usize = 0;
+            for (k < count) {
+                var each: vector.Vector[emit.Value] = vector.init[emit.Value](a);
+                if (alts.len > 0) {
+                    val alt: *vector.Vector[str] = ?alts.data[k];
+                    var j:   usize               = 0;
+                    for (j < alt.len) {
+                        if (!map.contains[str, u32](?in.atoms, ?alt.data[j])) { ret res[emit.Value, diag.Refusal].err{diag.refusal(nil, 0, NO_ATOM, alt.data[j])}; }
+                        vector.push[emit.Value](?each, emitted.name(emit.concat(f, "gen_extension.", emit.ident(f, alt.data[j]))));
+                        j = j + 1;
+                    }
+                }
+                vector.push[emit.Value](?each, emitted.name(emit.concat(f, "gen_extension.", emit.ident(f, width))));
+                val first: u32          = emit.pooled(f, ?p.ids, each.data, each.len::u32);
+                val alt:   *emit.Record = emit.record(f, "requirement.Alternative");
+                emit.member(f, alt, "all", emit.span(f, "requirement.Ids", "IDS", first, each.len::u32));
+                emit.member(f, alt, "none", emitted.name("requirement.NO_IDS"));
+                vector.push[emit.Value](?run, emitted.rec_value(alt));
+                k = k + 1;
+            }
+        }
+        mode = mode + 1;
+    }
+    val at: u32 = emit.pooled(f, ?p.alts, run.data, run.len::u32);
+    ret res[emit.Value, diag.Refusal].ok{emit.span(f, "requirement.Requirement", "gen_requirement.ALTERNATIVES", at, run.len::u32)};
+}
+
+# an enumeration of gen_operand named `id`, its members' names and values in `names` and `values`, its names index
+# keyed in order
+fun declare_enumeration(fo: *emit.File, id: str, names: *str, values: *u32, count: u32) {
+    val members: *emit.Array = emit.array(fo, "operand.Enumerant");
+    val keyed:   *emit.Array = emit.keyed(fo, "index.Entry");
+    var i:       u32         = 0;
+    for (i < count) {
+        val m: *emit.Record = emit.record(fo, "operand.Enumerant");
+        emit.member(fo, m, "name", emit.Value.text{names[i]});
+        emit.member(fo, m, "value", emitted.number(values[i]::i64));
+        emit.member(fo, m, "requires", emitted.name("requirement.NO_ALTERNATIVES"));
+        emit.member(fo, m, "params", emitted.name("operand.NO_GROUP"));
+        emit.item(fo, members, emitted.rec_value(m));
+        val entry: *emit.Record = emit.record(fo, "index.Entry");
+        emit.member(fo, entry, "key", emit.Value.text{names[i]});
+        emit.member(fo, entry, "row", emitted.number(i::i64));
+        emit.entry(fo, keyed, names[i], emitted.rec_value(entry));
+        i = i + 1;
+    }
+    emit.seal(fo, keyed);
+    emit.declare_array(fo, emit.concat(fo, id, "_MEMBERS"), members);
+    emit.declare_array(fo, emit.concat(fo, id, "_NAMES"), keyed);
+}
+
+# the enumerations the evex and apx operands take: `{z}`, the rounding controls, `{sae}` and the default flags of
+# ccmp and ctest, which vvvv's low four bits hold as of, sf, zf and cf (Intel APX 355828-009US 6, CCMPSCC), written in
+# that order joined by commas and empty for none, as llvm-objdump 23.1.1 prints `{dfv=of,cf}` and `{dfv=}`
+fun enumerations(fo: *emit.File) {
+    var z:  [1]str = [1]str{"z"};
+    var zv: [1]u32 = [1]u32{x86_opcode.ZEROING};
+    declare_enumeration(fo, "ZEROING", ?z[0], ?zv[0], 1);
+    var rc:  [4]str = [4]str{"rn-sae", "rd-sae", "ru-sae", "rz-sae"};
+    var rcv: [4]u32 = [4]u32{x86_opcode.RN_SAE, x86_opcode.RD_SAE, x86_opcode.RU_SAE, x86_opcode.RZ_SAE};
+    declare_enumeration(fo, "ROUNDING", ?rc[0], ?rcv[0], 4);
+    var sae:  [1]str = [1]str{"sae"};
+    var saev: [1]u32 = [1]u32{x86_opcode.SAE};
+    declare_enumeration(fo, "SAE", ?sae[0], ?saev[0], 1);
+    var dfv:  [5]str = [5]str{"", "of", "sf", "zf", "cf"};
+    var dfvv: [5]u32 = [5]u32{0, 8, 4, 2, 1};
+    declare_enumeration(fo, "DFV", ?dfv[0], ?dfvv[0], 5);
+}
+
+# the row table: every row's operands, fields, opcode record, requirement and effect, the rows by key and the codec,
+# the pools in modules of their own
+pub fun row_table(c: *set.Context, a: *A.Allocator, in: *emission.Input) err[diag.Refusal] {
+    val res_opened: res[*emit.File, diag.Refusal] = set.table(c, "row");
+    if (sel res_opened.err) { ret err[diag.Refusal].err{res_opened.err}; }
+    val f:              *emit.File                    = res_opened.ok;
+    var p:              pools.Pools                   = pools.Pools{f: f, classes: emit.pool(f, "u16"), numbers: emit.pool(f, "u32"), ids: emit.pool(f, "requirement.Id"), alts: emit.pool(f, "requirement.Alternative"), ops: emit.pool(f, "operand.Operand"), memories: emit.pool(f, "operand.Memory"), slices: emit.pool(f, "field.Slice"), words: emit.pool(f, "u64"), access: emit.pool(f, "effect.Access"), fixed: emit.pool(f, "effect.Fixed"), related: emit.pool(f, "effect.Relation"), ordered: emit.pool(f, "effect.Ordering"), effects: emit.pool(f, "effect.Effect"), opcodes: emit.array(f, "x86_opcode.Opcode"), fields: emit.pool(f, "field.Field"), table: emit.array(f, "row.Row"), keeps: emit.pool(f, "constraint.Constraint"), sides: emit.pool(f, "constraint.Side"), timings: emit.pool(f, "ct.Class"), terms: emit.pool(f, "effect.Term"), roles: emit.pool(f, "effect.RoleRule")};
+    val res_ops_opened: res[*emit.File, diag.Refusal] = set.table(c, "operand");
+    if (sel res_ops_opened.err) { ret err[diag.Refusal].err{res_ops_opened.err}; }
+    val fo:             *emit.File                    = res_ops_opened.ok;
+    val res_enc_opened: res[*emit.File, diag.Refusal] = set.table(c, "encoding");
+    if (sel res_enc_opened.err) { ret err[diag.Refusal].err{res_enc_opened.err}; }
+    val fe:            *emit.File                    = res_enc_opened.ok;
+    val res_fx_opened: res[*emit.File, diag.Refusal] = set.table(c, "effect");
+    if (sel res_fx_opened.err) { ret err[diag.Refusal].err{res_fx_opened.err}; }
+    val fx:            *emit.File                    = res_fx_opened.ok;
+    val res_fr_opened: res[*emit.File, diag.Refusal] = set.table(c, "requirement");
+    if (sel res_fr_opened.err) { ret err[diag.Refusal].err{res_fr_opened.err}; }
+    val fr:            *emit.File                    = res_fr_opened.ok;
+    val res_fc_opened: res[*emit.File, diag.Refusal] = set.table(c, "constraint");
+    if (sel res_fc_opened.err) { ret err[diag.Refusal].err{res_fc_opened.err}; }
+    val fc: *emit.File = res_fc_opened.ok;
+    emit.uses(fc, "masc.core.constraint");
+    emit.uses(fc, "masc.core.effect");
+    emit.uses(fo, "std.types.bool.false");
+    emit.uses(fo, "std.types.bool.true");
+    emit.uses(fo, "masc.core.index");
+    emit.uses(fo, "std.types.option.opt");
+    emit.uses(fo, "masc.core.operand");
+    emit.uses(fo, "masc.core.register");
+    emit.uses(fo, "masc.core.requirement");
+    emit.uses(fo, "x86_fixup: masc.isa.x86.fixup");
+    emit.uses(fo, "masc.isa.x86.gen_register");
+    emit.uses(fe, "std.types.bool.false");
+    emit.uses(fe, "masc.core.field");
+    emit.uses(fe, "x86_field: masc.isa.x86.field");
+    emit.uses(fe, "x86_opcode: masc.isa.x86.opcode");
+    emit.uses(fx, "std.types.bool.false");
+    emit.uses(fx, "std.types.bool.true");
+    emit.uses(fx, "masc.core.effect");
+    emit.uses(fx, "masc.core.field");
+    emit.uses(fx, "masc.core.operand");
+    emit.uses(fx, "masc.core.quantity");
+    emit.uses(fr, "masc.core.requirement");
+    emit.uses(fr, "x86_extension: masc.isa.x86.extension");
+    emit.uses(fr, "masc.isa.x86.gen_extension");
+    emit.uses(f, "masc.core.ct");
+    emit.uses(f, "masc.core.constraint");
+    emit.uses(f, "masc.core.dispatch");
+    emit.uses(f, "masc.core.field");
+    emit.uses(f, "masc.core.index");
+    emit.uses(f, "masc.core.requirement");
+    emit.uses(f, "masc.core.row");
+    emit.uses(f, "x86_field: masc.isa.x86.field");
+    emit.uses(f, "x86_form: masc.isa.x86.form");
+    emit.uses(f, "masc.isa.x86.gen_constraint");
+    emit.uses(f, "masc.isa.x86.gen_dispatch");
+    emit.uses(f, "masc.isa.x86.gen_effect");
+    emit.uses(f, "masc.isa.x86.gen_encoding");
+    emit.uses(f, "masc.isa.x86.gen_operand");
+    emit.uses(f, "masc.isa.x86.gen_register");
+    emit.uses(f, "masc.isa.x86.gen_requirement");
+    emit.uses(f, "x86_extension: masc.isa.x86.extension");
+    emit.uses(f, "masc.isa.x86.gen_extension");
+    enumerations(fo);
+    val keyed:   *emit.Array               = emit.keyed(f, "index.Entry");
+    val rs:      *vector.Vector[*rows.Row] = in.rows;
+    var handled: vector.Vector[str]        = vector.init[str](a);
+    var placed:  map.Map[str, u32]         = map.init[str, u32](a);
+    var i:       usize                     = 0;
+    for (i < rs.len) {
+        val res_put_in: res[bool, A.Error] = map.insert[str, u32](?placed, rs.data[i].key, i::u32);
+        if (sel res_put_in.err) { ret err[diag.Refusal].err{emission.memory(rs.data[i].key)}; }
+        i = i + 1;
+    }
+    i = 0;
+    for (i < rs.len) {
+        val r:   *rows.Row                 = rs.data[i];
+        var ops: vector.Vector[emit.Value] = vector.init[emit.Value](a);
+        var k:   usize                     = 0;
+        for (k < r.form.operands.len) {
+            val o:         *forms.Operand                = ?r.form.operands.data[k];
+            val res_shape: res[emit.Value, diag.Refusal] = shapes.shape(?p, in, a, r, o);
+            if (sel res_shape.err) { ret err[diag.Refusal].err{res_shape.err}; }
+            val x: *emit.Record = emit.record(f, "operand.Operand");
+            emit.member(f, x, "shape", res_shape.ok);
+            emit.member(f, x, "role", emitted.role(o.role));
+            if (o.what == forms.MEMORY || o.what == forms.MOFFS || o.what == forms.STRING || o.what == forms.REGISTER) { emit.member(f, x, "width", emitted.number(o.width::i64)); }
+            or                                                                                                         { emit.member(f, x, "width", emitted.number(0)); }
+            emit.member(f, x, "quantity", emitted.name(quantity_of(o)));
+            emit.member(f, x, "write", shapes.write_of(f, r, k));
+            vector.push[emit.Value](?ops, emitted.rec_value(x));
+            k = k + 1;
+        }
+        var operands: emit.Value = emitted.name("row.NO_OPERANDS");
+        if (ops.len > 0) { operands = emit.span(f, "row.Operands", "gen_operand.OPERANDS", emit.pooled(f, ?p.ops, ops.data, ops.len::u32), ops.len::u32); }
+        encodings.opcode_record(?p, r);
+        val fields:  emit.Value                    = encodings.fields_of(?p, a, r, i::u32);
+        val res_req: res[emit.Value, diag.Refusal] = requirement_of(?p, a, in, r);
+        if (sel res_req.err) { ret err[diag.Refusal].err{res_req.err}; }
+        val res_effect_of: res[u32, diag.Refusal] = effects.effect_of(?p, a, in, r);
+        if (sel res_effect_of.err) { ret err[diag.Refusal].err{res_effect_of.err}; }
+        val rr: *emit.Record = emit.record(f, "row.Row");
+        emit.member(f, rr, "key", emit.Value.text{r.key});
+        emit.member(f, rr, "mnemonic", emit.Value.text{r.mnemonic});
+        emit.member(f, rr, "operands", operands);
+        emit.member(f, rr, "encoding", fields);
+        emit.member(f, rr, "requires", res_req.ok);
+        emit.member(f, rr, "effect", emit.element(f, "gen_effect.EFFECTS", res_effect_of.ok));
+        emit.member(f, rr, "ct", class_of(?p, a, in, r));
+        emit.member(f, rr, "constraints", distinct_constraints(?p, r));
+        emit.member(f, rr, "flags", emitted.name(row_flags(r)));
+        emit.member(f, rr, "index", emitted.number(i::i64));
+        if (r.wider != nil) {
+            var wk:         str       = r.wider.key;
+            val opt_placed: opt[*u32] = map.get[str, u32](?placed, ?wk);
+            if (sel opt_placed.some) { emit.member(f, rr, "wider", emit.element(f, "ROWS", @opt_placed.some)); }
+        }
+        emit.item(f, p.table, emitted.rec_value(rr));
+        val entry: *emit.Record = emit.record(f, "index.Entry");
+        emit.member(f, entry, "key", emit.Value.text{r.key});
+        emit.member(f, entry, "row", emitted.number(i::i64));
+        emit.entry(f, keyed, r.key, emitted.rec_value(entry));
+        if (!emission.pushed(vector.push[str](?handled, r.key))) { ret err[diag.Refusal].err{emission.memory(r.key)}; }
+        i = i + 1;
+    }
+    val err_named: err[diag.Refusal] = set.handles(c, ?handled);
+    if (sel err_named.err) { ret err_named; }
+    emit.declare(fo, "CLASSES", nil, emit.Value.array{p.classes.array});
+    emit.declare_array(fo, "NUMBERS", p.numbers.array);
+    emit.declare(fo, "MEMORIES", nil, emit.Value.array{p.memories.array});
+    emit.declare(fo, "OPERANDS", nil, emit.Value.array{p.ops.array});
+    emit.declare(fe, "OPCODES", nil, emit.Value.array{p.opcodes});
+    emit.declare(fe, "SLICES", nil, emit.Value.array{p.slices.array});
+    emit.declare(fe, "FIELDS", nil, emit.Value.array{p.fields.array});
+    emit.declare(fx, "WORDS", nil, emit.Value.array{p.words.array});
+    emit.declare(fx, "ACCESSES", nil, emit.Value.array{p.access.array});
+    emit.declare(fx, "FIXED", nil, emit.Value.array{p.fixed.array});
+    if (emit.length(p.related.array) > 0) { emit.declare(fx, "RELATIONS", nil, emit.Value.array{p.related.array}); }
+    if (emit.length(p.ordered.array) > 0) { emit.declare(fx, "ORDERINGS", nil, emit.Value.array{p.ordered.array}); }
+    if (emit.length(p.terms.array) > 0)   { emit.declare(fx, "TERMS", nil, emit.Value.array{p.terms.array}); }
+    if (emit.length(p.roles.array) > 0)   { emit.declare(fx, "ROLE_RULES", nil, emit.Value.array{p.roles.array}); }
+    emit.declare(fx, "EFFECTS", nil, emit.Value.array{p.effects.array});
+    emit.declare(fr, "IDS", nil, emit.Value.array{p.ids.array});
+    emit.declare(fr, "ALTERNATIVES", nil, emit.Value.array{p.alts.array});
+    emit.declare(fc, "SIDES", nil, emit.Value.array{p.sides.array});
+    emit.declare(fc, "CONSTRAINTS", nil, emit.Value.array{p.keeps.array});
+    doit_class(f);
+    if (emit.length(p.timings.array) > 0) {
+        emit.uses(f, "std.types.bool.false");
+        emit.uses(f, "masc.core.effect");
+        emit.declare(f, "CT_CLASSES", nil, emit.Value.array{p.timings.array});
+    }
+    emit.declare(f, "ROWS", nil, emit.Value.array{p.table});
+    emit.declare(f, "KEYS", nil, emit.Value.array{keyed});
+    val codec: *emit.Record = emit.record(f, "dispatch.Codec");
+    emit.member(f, codec, "fields", emit.Value.address{"x86_field.TABLE"});
+    emit.member(f, codec, "registers", emit.Value.address{"gen_register.FILE"});
+    emit.member(f, codec, "rows", emit.span(f, "row.Rows", "ROWS", 0, rs.len::u32));
+    emit.member(f, codec, "keys", emit.span(f, "index.Index", "KEYS", 0, rs.len::u32));
+    emit.member(f, codec, "dispatch", emit.Value.address{"gen_dispatch.DISPATCH"});
+    emit.member(f, codec, "element", emitted.number(0));
+    emit.member(f, codec, "forms", emitted.name("x86_form.FIELDS"));
+    emit.declare(f, "CODEC", "dispatch.Codec", emitted.rec_value(codec));
+    emit.declare(f, "ROW_COUNT", "u32", emitted.number(rs.len::i64));
+    ret err[diag.Refusal].ok{};
+}
+
+# the condition of Intel's list: doitm=on, as DOIT_ALTERNATIVES
+fun doit_condition(f: *emit.File) emit.Value {
+    ret emit.span(f, "requirement.Requirement", "DOIT_ALTERNATIVES", 0, 1);
+}
+
+# the class of a row on Intel's list that keeps no register: dependent on no input under doitm=on and on every input
+# otherwise
+fun doit_class(f: *emit.File) {
+    val on: *emit.Array = emit.array(f, "requirement.Id");
+    emit.item(f, on, emitted.name("gen_extension.DOITM_ON"));
+    emit.declare(f, "DOIT_IDS", nil, emit.Value.array{on});
+    val alt: *emit.Record = emit.record(f, "requirement.Alternative");
+    emit.member(f, alt, "all", emit.span(f, "requirement.Ids", "DOIT_IDS", 0, 1));
+    emit.member(f, alt, "none", emitted.name("requirement.NO_IDS"));
+    val alts: *emit.Array = emit.array(f, "requirement.Alternative");
+    emit.item(f, alts, emitted.rec_value(alt));
+    emit.declare(f, "DOIT_ALTERNATIVES", nil, emit.Value.array{alts});
+    val gate: *emit.Record = emit.record(f, "ct.Gate");
+    emit.member(f, gate, "condition", doit_condition(f));
+    emit.member(f, gate, "inputs", emitted.name("ct.ALL_INPUTS"));
+    emit.member(f, gate, "remaining", emitted.name("ct.NO_INPUTS"));
+    emit.declare(f, "DOIT_INDEPENDENT", "ct.Class", emitted.variant(f, "ct.Class.conditional", emitted.rec_value(gate)));
+}
+
+# the constant-time class of `r`: dependent off Intel's list, else independent under doitm=on but for the register it
+# keeps, as rep movsb's count, each class keeping one pooled in CT_CLASSES
+fun class_of(p: *pools.Pools, a: *A.Allocator, in: *emission.Input, r: *rows.Row) emit.Value {
+    val f: *emit.File = p.f;
+    if (!rows.independent(r))   { ret emit.Value.address{"ct.DEPENDENT"}; }
+    if (r.kept == rows.NO_KEPT) { ret emit.Value.address{"DOIT_INDEPENDENT"}; }
+    var kept: vector.Vector[u32] = vector.init[u32](a);
+    vector.push[u32](?kept, r.kept);
+    val remaining: *emit.Record = emit.record(f, "ct.Inputs");
+    emit.member(f, remaining, "operands", emit.Value.hex{0});
+    emit.member(f, remaining, "accesses", emitted.name("false"));
+    emit.member(f, remaining, "implicit", emitted.variant(f, "ct.Registers.only", pools.set_in(p, a, in, ?kept, "gen_effect.WORDS")));
+    val gate: *emit.Record = emit.record(f, "ct.Gate");
+    emit.member(f, gate, "condition", doit_condition(f));
+    emit.member(f, gate, "inputs", emitted.name("ct.ALL_INPUTS"));
+    emit.member(f, gate, "remaining", emitted.rec_value(remaining));
+    var one: [1]emit.Value = [1]emit.Value{emitted.variant(f, "ct.Class.conditional", emitted.rec_value(gate))};
+    ret emit.element(f, "CT_CLASSES", emit.pooled(f, ?p.timings, ?one[0], 1));
+}
