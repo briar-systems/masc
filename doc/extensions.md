@@ -34,6 +34,11 @@ floating-point instruction and `armv8-a+fp+simd` does. A feature's revision
 is not enforced, so `+sve` is admitted at `armv8-a`. A RISC-V isa string is
 read and spelled in the canonical order of the isa naming grammar.
 
+Removing an extension, by `no<ext>` or `-name`, takes it and every extension
+that implies it. An extension that two others bring only together is taken
+with whichever brought it. One that was named stays, so `+sve2p1+sme+nosme`
+keeps SVE2p1.
+
 An unknown name is refused, and the refusal lists every name the set takes:
 
 ```
