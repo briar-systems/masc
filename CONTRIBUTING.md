@@ -45,21 +45,19 @@ build never refreshes it. Pull gen again after every change to masc, or gen
 builds against the masc of the last pull.
 
 Dependencies are `[dep.<name>]` tables in `mach.toml`, and the exact commit of
-each is the committed gitlink under `dep/`. There is no lock file.
-`mach dep pull .` realizes the committed pins and `mach dep update` moves them.
+each is its table's `pin` key. There is no lock file, and `dep/` is ignored.
+`mach dep pull .` realizes the pins under `dep/` and `mach dep update` moves
+them.
 
-masc chooses only `mink`. Every other pin under `dep/` is the commit mink's
-own `dep/` gitlink names, so masc builds against the std mink was built and
-tested against: a mink take moves `dep/std` to mink's `dep/std` in the same
-commit.
+masc chooses only `mink`. Every other pin in `mach.toml` is the commit mink's
+own `mach.toml` pins, so masc builds against the std mink was built and tested
+against: a mink take moves masc's `std` pin to mink's in the same commit.
 
-`gen` is a root of its own, so it pins masc's dependencies again under
-`gen/dep/`. A pin of `mink` or `std` moved in `dep/` moves to the same commit
-in `gen/dep/` in the same commit, or the generators build masc against
-different code than masc builds against. mach does not report the pins
-disagreeing, so CI's "pins agree with mink's" step compares each `dep/<x>`
-with mink's and each `gen/dep/<x>` with `dep/<x>`. Check them locally with
-`git ls-files -s dep gen/dep`.
+`gen` is a root of its own, so `gen/mach.toml` pins masc's dependencies again.
+A pin moved in `mach.toml` moves to the same commit in `gen/mach.toml` in the
+same commit, or the generators build masc against different code than masc
+builds against. mach does not report the pins disagreeing, so CI's "pins agree
+with mink's" step compares each pin with mink's and with gen's.
 
 
 ## Formatting
