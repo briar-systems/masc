@@ -32,8 +32,10 @@ A line comment runs from the set's marker to the end of the line:
 | wasm    | `;;`         |
 | SPIR-V  | `;`          |
 
-On the machine sets a comment may also run from `/*` to `*/`, across lines.
-A comment that is not closed is refused.
+On the machine sets a comment may also run from `/*` to `*/`, across lines. It
+is blank wherever it stands, so inside a statement it ends nothing:
+`mov rax, /* one */ 1` is one instruction, and a statement whose block comment
+spans lines goes on after it. A comment that is not closed is refused.
 
 ## Names
 

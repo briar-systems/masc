@@ -4,14 +4,17 @@
 # numbered `1:`, a directive, whose head starts with a dot, or an
 # instruction, and a line holds any number of them: labels come before what
 # follows them on the line, and the set's separator ends a statement within
-# one. comments run from the set's comment marker or `/*` to their end and
-# are no statement. every token carries its line and column.
+# one. a comment runs from the set's comment marker to its line's end, or
+# from `/*` to `*/`, and is blank wherever it stands: inside a statement it
+# ends nothing, so a statement whose block comment spans lines goes on after
+# it. every token carries its line and column.
 #
 # statements reach the assembler through a feed, which hands on one at a
 # time. the lexer is the feed of a text, and a layer that rewrites the
 # stream, as macros and conditional assembly do, is a feed over another
 # feed, so the assembler reads expansions as it reads source. a statement's
-# text need not be the file's: an expansion's tokens are positioned in its
+# text need not be the file's: a block comment in it reads as blank, and an
+# expansion's tokens are positioned in its
 # definition, and its site is where the file being assembled states it.
 
 use std.types.bool.bool;
@@ -87,6 +90,8 @@ pub rec Feed {
 # the feed of one text
 # ---
 # text:      the text
+# read:      the caller's copy of the text that statements are read from, every block comment the lexer has passed
+#            blanked but for its line ends, so each byte of a statement keeps its line and column
 # len:       its length
 # at:        the offset read to
 # position:  the position of `at`
@@ -94,6 +99,7 @@ pub rec Feed {
 # separator: the set's statement separator
 pub rec Lexer {
     text:      *u8;
+    read:      *u8;
     len:       usize;
     at:        usize;
     position:  diagnostic.Position;
@@ -101,9 +107,15 @@ pub rec Lexer {
     separator: u8;
 }
 
-# a lexer over the `len` bytes of `text`, whose first byte is at `origin`, in the dialect `source`
-pub fun lexer(text: *u8, len: usize, origin: diagnostic.Position, source: *core_source.Source) Lexer {
-    ret Lexer{text: text, len: len, at: 0, position: origin, comment: source.comment, separator: source.separator};
+# a lexer over the `len` bytes of `text`, whose first byte is at `origin`, in the dialect `source`, handing on
+# statements read from `read`, `len` bytes of the caller's that it fills with the text and blanks comments in
+pub fun lexer(text: *u8, read: *u8, len: usize, origin: diagnostic.Position, source: *core_source.Source) Lexer {
+    var i: usize = 0;
+    for (i < len) {
+        read[i] = text[i];
+        i       = i + 1;
+    }
+    ret Lexer{text: text, read: read, len: len, at: 0, position: origin, comment: source.comment, separator: source.separator};
 }
 
 # `l` as a feed, which reads it in place
@@ -127,6 +139,17 @@ fun step(l: *Lexer) {
     l.at              = l.at + 1;
 }
 
+# the lexer moved past one byte of a block comment, blanked where statements are read
+fun blank(l: *Lexer) {
+    if (l.read != nil && l.text[l.at] != '\n') { l.read[l.at] = ' '; }
+    step(l);
+}
+
+# whether a block comment starts at the lexer's offset
+fun blocked(l: *Lexer) bool {
+    ret peek(l, 0) == '/' && peek(l, 1) == '*';
+}
+
 # whether the comment marker starts at the lexer's offset
 fun commenting(l: *Lexer) bool {
     val n: usize = str_len(l.comment);
@@ -145,16 +168,16 @@ fun refusal(message: str, at: diagnostic.Position, len: usize) diagnostic.Diagno
 
 # the lexer moved past a comment that starts at its offset, refused when a block comment is not closed
 fun skip_comment(l: *Lexer) res[bool, diagnostic.Diagnostic] {
-    if (peek(l, 0) == '/' && peek(l, 1) == '*') {
+    if (blocked(l)) {
         val at: diagnostic.Position = l.position;
-        step(l);
-        step(l);
+        blank(l);
+        blank(l);
         for (!(peek(l, 0) == '*' && peek(l, 1) == '/')) {
             if (l.at >= l.len) { ret res[bool, diagnostic.Diagnostic].err{refusal(UNCLOSED_COMMENT, at, 2)}; }
-            step(l);
+            blank(l);
         }
-        step(l);
-        step(l);
+        blank(l);
+        blank(l);
         ret res[bool, diagnostic.Diagnostic].ok{true};
     }
     if (commenting(l)) {
@@ -198,11 +221,25 @@ fun skip_quoted(l: *Lexer) res[bool, diagnostic.Diagnostic] {
     ret res[bool, diagnostic.Diagnostic].ok{true};
 }
 
+# the lexer moved past the blanks and block comments within a statement, refused when a comment is not closed
+fun skip_gap(l: *Lexer) res[bool, diagnostic.Diagnostic] {
+    for (l.at < l.len) {
+        if (is_blank(l.text[l.at])) {
+            step(l);
+            cnt;
+        }
+        if (!blocked(l)) { brk; }
+        val res_comment: res[bool, diagnostic.Diagnostic] = skip_comment(l);
+        if (sel res_comment.err) { ret res_comment; }
+    }
+    ret res[bool, diagnostic.Diagnostic].ok{true};
+}
+
 # the length of the comment, string or character constant of `source`'s dialect that starts at `at` in the `len` bytes
 # of `text`, 0 where none starts, as the lexer passes it: a comment to its line's end or its `*/`, a string to its
 # closing quote or the line's end and a character constant as `'c` or `'c'`. a block comment never closed runs to `len`
 pub fun skipped(source: *core_source.Source, text: *u8, at: usize, len: usize) usize {
-    var l:           Lexer                            = lexer(?text[at], len - at, diagnostic.START, source);
+    var l:           Lexer                            = Lexer{text: ?text[at], read: nil, len: len - at, at: 0, position: diagnostic.START, comment: source.comment, separator: source.separator};
     val res_comment: res[bool, diagnostic.Diagnostic] = skip_comment(?l);
     if (sel res_comment.err) { ret l.at; }
     if (res_comment.ok)      { ret l.at; }
@@ -229,7 +266,8 @@ fun next(context: ptr, out: *Statement) res[bool, diagnostic.Diagnostic] {
     for (peek(l, 0) == '{') {
         for (l.at < l.len && l.text[l.at] != '}' && l.text[l.at] != '\n') { step(l); }
         if (peek(l, 0) == '}') { step(l); }
-        for (l.at < l.len && is_blank(l.text[l.at])) { step(l); }
+        val res_marked: res[bool, diagnostic.Diagnostic] = skip_gap(l);
+        if (sel res_marked.err) { ret res_marked; }
     }
     # a label's name may be quoted (`masc.syntax.name`), as `"a b":`, and a quoted head that no colon follows is no head
     val quoted: usize = spell.quoted(l.text, l.at, l.len);
@@ -247,7 +285,7 @@ fun next(context: ptr, out: *Statement) res[bool, diagnostic.Diagnostic] {
     }
     var h: Token = head;
     h.len    = l.at - head.at;
-    out.text = l.text;
+    out.text = l.read;
     out.head = h;
     out.site = h.position;
     if (h.len > 0 && peek(l, 0) == ':') {
@@ -258,15 +296,20 @@ fun next(context: ptr, out: *Statement) res[bool, diagnostic.Diagnostic] {
     }
     out.kind = INSTRUCTION;
     if (h.len > 0 && l.text[head.at] == '.') { out.kind = DIRECTIVE; }
-    for (l.at < l.len && is_blank(l.text[l.at])) {
-        step(l);
-    }
+    val res_gap: res[bool, diagnostic.Diagnostic] = skip_gap(l);
+    if (sel res_gap.err) { ret res_gap; }
     var body: Token = Token{at: l.at, len: 0, position: l.position};
     var end:  usize = l.at;
-    # to the line's end, a separator or a comment, past strings that may hold any of them
+    # to the line's end, a separator or a line comment, past strings that may hold any of them and block comments,
+    # which the body holds only when text follows them
     for (l.at < l.len) {
         val c: u8 = l.text[l.at];
-        if (c == '\n' || c == l.separator || commenting(l) || (c == '/' && peek(l, 1) == '*')) { brk; }
+        if (c == '\n' || c == l.separator || commenting(l)) { brk; }
+        if (blocked(l)) {
+            val res_comment: res[bool, diagnostic.Diagnostic] = skip_comment(l);
+            if (sel res_comment.err) { ret res_comment; }
+            cnt;
+        }
         val res_quoted: res[bool, diagnostic.Diagnostic] = skip_quoted(l);
         if (sel res_quoted.err) { ret res_quoted; }
         if (!res_quoted.ok)     { step(l); }
