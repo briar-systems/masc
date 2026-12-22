@@ -54,6 +54,9 @@ AArch64, `L` on Mach-O and on COFF for 32-bit x86. Labels the assembler and
 the disassembler make with no name use the stem `.Ltmp` or `Ltmp` with a
 number after it.
 
+A `.type` or `.size` of a private name is kept, and a symbol the object keeps
+for the name, as for one a relocation names into a merged section, carries it.
+
 ## Numbers, characters and strings
 
 A number is decimal, hexadecimal after `0x`, binary after `0b`, octal after
