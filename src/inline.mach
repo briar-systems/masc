@@ -225,7 +225,7 @@ pub val UNSWITCHED:  str = "the set does not switch this state within an object"
 pub val UNRETURNED:  str = "the block ends at another state than it starts at";
 pub val UNSTATED:    str = "the block's selection does not take this state";
 
-# no operand, as `Parsed.refused` holds before a probe refuses one
+# no operand
 val NO_NAME: u32 = 0xffff_ffff;
 
 # the symbol a probe reads for a name in the text, which no builder holds
@@ -304,7 +304,6 @@ rec Item {
 # count:       how many operands there are
 # narrowings:  for each operand, the largest part of its place a row of the statement read last admits, none for none
 # starved:     whether the allocator refused a probe the room it took
-# refused:     the operand whose name a probe refused last, NO_NAME for none
 # spelled:     the operands' names, each followed by a nul
 # spelled_len: its length
 # items:       its statements in order
@@ -332,7 +331,6 @@ rec Parsed {
     narrowings:  *opt[Registers];
     starved:     bool;
     count:       u32;
-    refused:     u32;
     spelled:     *u8;
     spelled_len: usize;
     items:       vector.Vector[Item];
@@ -597,10 +595,7 @@ fun name_read(context: ptr, r: *core_syntax.Reader, desc: *operand.Operand, out:
     var err_probe: err[diagnostic.Diagnostic] = err[diagnostic.Diagnostic].ok{};
     if (g.locations == nil) { err_probe = probe(g.p, r, desc, n.operand, at, n.len, out); }
     or                      { err_probe = placed(r, desc, ?g.locations[n.operand], at, n.len, out); }
-    if (sel err_probe.err) {
-        r.at        = at;
-        g.p.refused = n.operand;
-    }
+    if (sel err_probe.err) { r.at = at; }
     ret opt[err[diagnostic.Diagnostic]].some{err_probe};
 }
 
@@ -615,8 +610,6 @@ fun name_address(context: ptr, r: *core_syntax.Reader, at: usize) bool {
         ret sel location.memory;
     }
     val o: *Operand = ?g.p.operands[n.operand];
-    # a name that is not yet memory where the syntax wants an address is the probe's refusal of its place
-    if (!(sel o.constraint.memory)) { g.p.refused = n.operand; }
     ret sel o.constraint.memory;
 }
 
@@ -1090,7 +1083,6 @@ fun make(a: *A.Allocator, text: View, origin: diagnostic.Position, s: *set.Set, 
     p.narrowings  = nil;
     p.starved     = false;
     p.count       = operands.len;
-    p.refused     = NO_NAME;
     p.spelled     = nil;
     p.spelled_len = 0;
     p.items       = vector.init[Item](a);
@@ -1460,29 +1452,95 @@ fun lex(p: *Parsed, got: *vector.Vector[diagnostic.Diagnostic]) bool {
     }
 }
 
-# instruction statement `index` read under the block's context with every name a probe of its constraint, its refusal
-# gathered, false when the allocator refused
-fun check(p: *Parsed, index: u32, got: *vector.Vector[diagnostic.Diagnostic]) bool {
-    val it: *Item   = ?p.items.data[index::usize];
-    var g:  Reading = Reading{p: p, item: it, index: index, locations: nil, b: nil, numbered: nil, spelled: nil, named: nil, failed: opt[build_refusal.Refusal].none{}};
+# instruction statement `it`, at `index`, read with every name a probe of its operand's place
+fun probed(p: *Parsed, it: *Item, index: u32) res[err[diagnostic.Diagnostic], A.Error] {
+    var g: Reading = Reading{p: p, item: it, index: index, locations: nil, b: nil, numbered: nil, spelled: nil, named: nil, failed: opt[build_refusal.Refusal].none{}};
     var ex: relax.Expansion;
-    p.refused = NO_NAME;
-    var k: u32 = 0;
+    var k:  u32 = 0;
     for (k < p.count) {
         p.narrowings[k] = opt[Registers].none{};
         k               = k + 1;
     }
-    val res_read: res[err[diagnostic.Diagnostic], A.Error] = read_statement(?g, it.view, ?p.modes, ?ex);
+    ret read_statement(?g, it.view, ?p.modes, ?ex);
+}
+
+# instruction statement `index` read under the block's context, its refusal gathered and the operand at fault moved to
+# its next place, which `moved` states, false when the allocator refused
+fun check(p: *Parsed, index: u32, got: *vector.Vector[diagnostic.Diagnostic], moved: *bool) bool {
+    val it: *Item = ?p.items.data[index::usize];
+    @moved = false;
+    val res_read: res[err[diagnostic.Diagnostic], A.Error] = probed(p, it, index);
     if (sel res_read.err)     { ret false; }
     if (p.starved)            { ret false; }
     if (!sel res_read.ok.err) { ret true; }
-    # a statement refused where no probe refused a name may refuse a place one of its names took, as an immediate read
-    # as the displacement of an address it spells in part, so its last chosen name not yet in memory is the cause
-    if (p.refused >= p.count) { p.refused = unsettled(p, it); }
+
     # a name the block declares no operand of is the cause before the syntax's refusal of what it reads there
     val opt_named: opt[diagnostic.Diagnostic] = undeclared(p, it);
     if (sel opt_named.some) { ret diagnose(p.a, got, opt_named.some); }
-    ret diagnose(p.a, got, res_read.ok.err);
+    if (!diagnose(p.a, got, res_read.ok.err)) { ret false; }
+
+    # the operand whose name the refusal is at is the one to move
+    val at_fault: u32 = named_at(p, it, res_read.ok.err.span.start.offset);
+    if (at_fault != NO_NAME) {
+        @moved = demoted(p, at_fault);
+        ret true;
+    }
+    val res_settled: res[bool, A.Error] = settled(p, it, index);
+    if (sel res_settled.err) { ret false; }
+    @moved = res_settled.ok;
+    ret true;
+}
+
+# the operand of the name statement `it` writes at byte `offset` of the caller's file, NO_NAME for none
+fun named_at(p: *Parsed, it: *Item, offset: usize) u32 {
+    var i: u32 = 0;
+    for (i < it.names.len) {
+        val n: *Name = ?p.names.data[(it.names.first + i)::usize];
+        if (p.origin.offset + n.at == offset) { ret n.operand; }
+        i = i + 1;
+    }
+    ret NO_NAME;
+}
+
+# a statement refused at no name, as an immediate read as the displacement of an address it spells in part, settled by
+# moving its names to later places, the last first, until it reads or is refused at a name, and then every move it
+# reads without undone. false when no moves make it read, with every operand where it was
+fun settled(p: *Parsed, it: *Item, index: u32) res[bool, A.Error] {
+    var before: vector.Vector[Constraint] = vector.init[Constraint](p.a);
+    fin { vector.dnit[Constraint](?before); }
+    var k: u32 = 0;
+    for (k < p.count) {
+        val res_kept: res[usize, A.Error] = vector.push[Constraint](?before, p.operands[k].constraint);
+        if (sel res_kept.err) { ret res[bool, A.Error].err{res_kept.err}; }
+        k = k + 1;
+    }
+
+    for {
+        val last: u32 = unsettled(p, it);
+        if (last == NO_NAME || !demoted(p, last)) {
+            k = 0;
+            for (k < p.count) {
+                p.operands[k].constraint = before.data[k];
+                k                        = k + 1;
+            }
+            ret res[bool, A.Error].ok{false};
+        }
+        val res_read: res[err[diagnostic.Diagnostic], A.Error] = probed(p, it, index);
+        if (sel res_read.err) { ret res[bool, A.Error].err{res_read.err}; }
+        if (sel res_read.ok.ok) { brk; }
+        if (named_at(p, it, res_read.ok.err.span.start.offset) != NO_NAME) { ret res[bool, A.Error].ok{true}; }
+    }
+
+    k = 0;
+    for (k < p.count) {
+        val moved: Constraint = p.operands[k].constraint;
+        p.operands[k].constraint = before.data[k];
+        val res_read: res[err[diagnostic.Diagnostic], A.Error] = probed(p, it, index);
+        if (sel res_read.err) { ret res[bool, A.Error].err{res_read.err}; }
+        if (sel res_read.ok.err) { p.operands[k].constraint = moved; }
+        k = k + 1;
+    }
+    ret res[bool, A.Error].ok{true};
 }
 
 # the operand of the last name of statement `it` whose chosen place is not yet memory, NO_NAME for none
@@ -1532,13 +1590,14 @@ pub fun parse(a: *A.Allocator, text: View, origin: diagnostic.Position, s: *set.
     for (whole && i < p.items.len::u32) {
         if (p.items.data[i::usize].st.kind == source.INSTRUCTION) {
             val before: usize = got.len;
-            whole = check(p, i, ?got);
+            var moved:  bool  = false;
+            whole = check(p, i, ?got, ?moved);
             if (whole && got.len > before) {
                 # a chosen operand the statement refused at its place is settled at its next, and every statement read
                 # again. the first refusal for want of the selection is kept, as the place a later reading refuses
                 # the name at says nothing of what the instruction needs
                 val unmet: usize = first_unmet(?got, before);
-                if (demoted(p)) {
+                if (moved) {
                     if (unmet < got.len && !keeps(?kept, i)) {
                         whole                    = held(vector.push[Kept](?kept, Kept{statement: i, refusal: got.data[unmet]}));
                         got.data[unmet].requires = requirement.NO_ALTERNATIVES;
@@ -1632,12 +1691,11 @@ fun first_place(c: Constraint) Constraint {
     ret Constraint.memory{};
 }
 
-# the operand a probe refused last settled at the place its choice tries after the one it is at, false when it is no
-# chosen operand or has no place left: from registers, the largest part of them a row of the statement admits, then
+# operand `k` settled at the place its choice tries after the one it is at, false when it is no chosen operand or has
+# no place left: from registers, the largest part of them a row of the statement admits, then
 # memory
-fun demoted(p: *Parsed) bool {
-    if (p.refused >= p.count) { ret false; }
-    val k:     u32        = p.refused;
+fun demoted(p: *Parsed, k: u32) bool {
+    if (k >= p.count) { ret false; }
     val given: Constraint = p.choices[k];
     if (!(sel given.chosen)) { ret false; }
     val now: Constraint = p.operands[k].constraint;
