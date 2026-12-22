@@ -70,12 +70,24 @@ mach fmt --check gen
 ```
 
 The tree is canonical: `mach fmt .` and `mach fmt gen` must leave it
-unchanged before a pull request is opened. masc carries no tests and no
-comparison against another toolchain. CI builds every target
-once, on linux, then runs the program on each host it tests: it disassembles
-objects of every target, assembles the ELF ones again, and all hosts must write
-the same bytes. A pull request tests linux-x86_64. A release tests every host,
-and publishes the very files they ran.
+unchanged before a pull request is opened. masc carries no unit tests and
+no comparison against another toolchain. It is checked against itself:
+`test/roundtrip.py` disassembles every object of a build, assembles the text
+again, and compares the sections, relocations and global symbols with the
+first object's. What masc still refuses is listed at its top, and any other
+refusal fails:
+
+```
+mach build . --all -t windows-x86_64
+python3 test/roundtrip.py out/linux-x86_64/debug/bin/masc \
+    out/windows-x86_64/debug/obj windows-x86_64
+```
+
+CI builds every target once, on linux, and round trips the objects of each,
+and mach-std's for riscv64. It then runs the program on each host it tests: it
+disassembles objects of every target, assembles the ELF ones again, and all
+hosts must write the same bytes. A pull request tests linux-x86_64. A release
+tests every host, and publishes the very files they ran.
 
 
 ## Branching
