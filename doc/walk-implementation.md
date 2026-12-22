@@ -267,9 +267,10 @@ model that reads the registers the set states for it (`set.Arch.gates`), so
 a secret in any of them is refused, worded `ct.UNCHECKED`. neither it nor a
 call preserves a configuration state the set says a callee may change, as
 risc-v's `vl` and `vtype`, which the walk then does not know.
-a jump that may leave the function with no model, conditional or not, is
-refused in the same words when anything is secret, since the walk cannot tell
-which registers it hands on.
+a jump that may leave the function with no model, conditional or not, and a
+machine set's last instruction that runs on past the code are refused in the
+same words when anything is secret, since the walk cannot tell which registers
+they hand on. a call that ends the code is taken never to return.
 a tail call ends its path, its target not followed as no call's is, once
 what chooses its callee is checked as any transfer's target is. it is a jump
 whose row states a function as its target, as wasm return_call, or past the

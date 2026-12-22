@@ -187,9 +187,10 @@ verified check
 
 A call whose callee nothing states leaves every register and every address
 secret after it when anything was before. A jump out of the function is
-refused when anything is secret, and so is a system call or a hypercall
-with a secret in a register its convention reads, as `rax` or `rdi` of x86's
-`syscall`:
+refused when anything is secret, as is code that runs off its end into what
+follows. A call that ends the code is taken never to return. A system call or
+a hypercall is refused with a secret in a register its convention reads, as
+`rax` or `rdi` of x86's `syscall`:
 
 ```
 error[walk.refused] secret value passed to a callee not checked constant time in it
