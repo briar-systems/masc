@@ -116,9 +116,9 @@ note[disasm.unwritten] the text does not state trait riscv-arch rv64i2p1_m2p0_a2
 
 `-q` drops these notes. What the text cannot state at all is refused with
 `disasm.refused`, naming the section and offset, with nothing printed: a
-group that is no comdat group, a link-order owner no name reads back to,
-note records, index entries, a version record, a relocation that
-subtracts a symbol, a call frame record no `.cfi_*` line states and a
+group that is no comdat group or whose signature is empty, a link-order
+owner no name reads back to, note records, index entries, a version record,
+a relocation that subtracts a symbol, a call frame record no `.cfi_*` line states and a
 significant address of a section symbol or a nameless one.
 
 A copy of a merged definition whose identity the object holds by its symbol
