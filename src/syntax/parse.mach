@@ -4,9 +4,12 @@
 # index and tries them in row order, a row's template and then each alias of
 # that row, the order of the encoder's preference, and takes the first whose
 # text matches and whose values the row admits under the selection. an alias
-# resolves to its base row's value. when no candidate takes the text, the
-# refusal is the one of the candidate that read it whole, or else of the one
-# that read furthest, at its column.
+# resolves to its base row's value. most candidates refuse the text for the
+# registers and punctuation it starts with, so those are weighed against each
+# template first, each register read once, and a candidate they rule out is
+# passed over unread. when no candidate takes the text, every one is read, and
+# the refusal is the one of the candidate that read it whole, or else of the
+# one that read furthest, at its column.
 
 use std.types.bool.bool;
 use std.types.bool.false;
@@ -316,28 +319,34 @@ fun ends_word(template: str, at: usize) bool {
     ret next.kind == core_syntax.SPACE || next.kind == core_syntax.END || next.kind == core_syntax.OPEN || next.kind == core_syntax.CLOSE;
 }
 
-# whether the text starts with the template's mnemonic, a space of it read as any run of white space between a prefix
-# and its word, and ends a word there where the template's mnemonic does
+# whether the text starts with the template's mnemonic
 fun keyed(r: *core_syntax.Reader, template: str, from: usize) bool {
-    val key: View  = core_syntax.mnemonic(r.syntax.prefixes, template);
-    var i:   usize = from;
-    var k:   usize = 0;
+    val opt_past: opt[usize] = past_key(r, core_syntax.mnemonic(r.syntax.prefixes, template), template, from);
+    ret sel opt_past.some;
+}
+
+# where the text at `from` goes on past the mnemonic `key` of `template`, a space of it read as any run of white space
+# between a prefix and its word, none when the text does not start with it or does not end a word there where the
+# template's mnemonic does
+fun past_key(r: *core_syntax.Reader, key: View, template: str, from: usize) opt[usize] {
+    var i: usize = from;
+    var k: usize = 0;
     for (k < key.len) {
         val c: u8 = key.data[k];
         if (c == ' ') {
-            if (i >= r.end || !read.is_blank(r.text[i])) { ret false; }
+            if (i >= r.end || !read.is_blank(r.text[i])) { ret opt[usize].none{}; }
             for (i < r.end && read.is_blank(r.text[i])) {
                 i = i + 1;
             }
         }
         or {
-            if (i >= r.end || !read.same(r, r.text[i], c)) { ret false; }
+            if (i >= r.end || !read.same(r, r.text[i], c)) { ret opt[usize].none{}; }
             i = i + 1;
         }
         k = k + 1;
     }
-    if (key.len == 0) { ret true; }
-    ret !(read.word(key.data[key.len - 1]) && ends_word(template, key.len) && i < r.end && read.word(r.text[i]));
+    if (key.len != 0 && i < r.end && read.word(r.text[i]) && read.word(key.data[key.len - 1]) && ends_word(template, key.len)) { ret opt[usize].none{}; }
+    ret opt[usize].some{i};
 }
 
 # whether template text `c` opens an address
@@ -699,6 +708,121 @@ fun by_alias(rd: *core_syntax.Reader, a: *core_syntax.Alias, best: *Best) opt[in
     ret opt_admitted;
 }
 
+# a register read at one place of the text
+# ---
+# at:   the place
+# end:  the offset past it
+# read: the register, none where the text there names none
+rec Word {
+    at:   usize;
+    end:  usize;
+    read: opt[register.Id];
+}
+
+# the most registers of a text kept while its candidates are weighed
+val WORDS: u32 = 4;
+
+# the registers a text has been read for, each once for all its candidates
+rec Words {
+    at:  [WORDS]Word;
+    len: u32;
+}
+
+# the register at the reader's position, read again only where `words` holds no room for it
+fun word_at(rd: *core_syntax.Reader, words: *Words) Word {
+    var i: u32 = 0;
+    for (i < words.len) {
+        if (words.at[i].at == rd.at) { ret words.at[i]; }
+        i = i + 1;
+    }
+    var w:       Word                                    = Word{at: rd.at, end: rd.at, read: opt[register.Id].none{}};
+    val res_reg: res[register.Id, diagnostic.Diagnostic] = read.register_value(rd, false);
+    if (sel res_reg.ok) {
+        w.end  = rd.at;
+        w.read = opt[register.Id].some{res_reg.ok};
+    }
+    rd.at = w.at;
+    if (words.len < WORDS) {
+        words.at[words.len] = w;
+        words.len           = words.len + 1;
+    }
+    ret w;
+}
+
+# whether row `r`, or its alias `a` where it is not nil, refuses register `id` as operand `op` of its spelling, on its own
+fun refuses(rd: *core_syntax.Reader, r: *row.Row, a: *core_syntax.Alias, op: u8, id: register.Id) bool {
+    var given: operand.Value = operand.Value.register{id};
+    if (a != nil && a.derive != nil) {
+        val err_own: err[field.Refusal] = codec.admits_value(rd.codec, rd.ctx, core_syntax.alias_operand(a, r, op), ?given, op);
+        ret sel err_own.err;
+    }
+    var base: u8 = op;
+    if (a != nil) {
+        # the base operand that holds the alias's as it is read, none where a source makes another value of it
+        base = 0;
+        for (base::u32 < a.sources.len) {
+            val src: core_syntax.Source = a.sources.at[base];
+            if (sel src.operand && src.operand == op) { brk; }
+            base = base + 1;
+        }
+        if (base::u32 >= a.sources.len) { ret false; }
+    }
+    val err_alone: err[field.Refusal] = codec.admits_operand(rd.codec, rd.ctx, r, base, ?given);
+    ret sel err_alone.err;
+}
+
+# whether the text rules out the candidate of row `r`, or of its alias `a` where it is not nil, by what it starts with:
+# its punctuation, and the registers read whole, up to the first piece of `template` that reads anything else, as an
+# optional group or an address. match and admit refuse whatever this does, so passing over the candidate changes
+# nothing but the refusal kept for it
+# ---
+# from:  the offset of the template past its mnemonic
+# at:    the offset of the text past it
+# words: the registers read so far
+fun misfit(rd: *core_syntax.Reader, r: *row.Row, a: *core_syntax.Alias, template: str, from: usize, at: usize, words: *Words) bool {
+    var next:  usize = from;
+    var after: bool  = false;
+    var seen:  u32   = 0;
+    rd.at = at;
+    for {
+        val p: core_syntax.Piece = core_syntax.piece(template, next);
+        next = p.at + p.len;
+        if (rd.at == rd.marked) { rd.at = rd.at + rd.skipped; }
+        if (p.kind == core_syntax.END) {
+            read.skip(rd);
+            ret rd.at != rd.end;
+        }
+        or (p.kind == core_syntax.SPACE) {
+            read.skip(rd);
+            after = false;
+        }
+        or (p.kind == core_syntax.TEXT) {
+            if (after) { read.skip(rd); }
+            after = false;
+            val c: u8 = template[p.at];
+            if (read.peek(rd) == 0 || !read.same(rd, read.peek(rd), c)) { ret true; }
+            rd.at = rd.at + 1;
+        }
+        or (p.kind == core_syntax.HOLE) {
+            val bit:  u32              = 1::u32 << p.operand::u32;
+            var desc: *operand.Operand = nil;
+            if (a != nil)                                              { desc = core_syntax.alias_operand(a, r, p.operand); }
+            or (p.operand::u32 < r.operands.len)                       { desc = ?r.operands.at[p.operand]; }
+            if (desc == nil || p.format.len != 0 || (seen & bit) != 0) { ret false; }
+            val shape: *operand.Shape = ?desc.shape;
+            if (!sel shape.register)                                                                   { ret false; }
+            if (desc.quantity == operand.VARIADIC || read.tuples(rd.codec.registers, ?shape.register)) { ret false; }
+            val w: Word = word_at(rd, words);
+            if (sel w.read.none)                           { ret true; }
+            if (refuses(rd, r, a, p.operand, w.read.some)) { ret true; }
+            rd.at = w.end;
+            seen  = seen | bit;
+            after = true;
+        }
+        or { ret false; }
+    }
+}
+
 # whether candidate `a` is tried after candidate `b`
 fun later(a: core_syntax.Candidate, b: core_syntax.Candidate) bool {
     ret a.row > b.row || (a.row == b.row && a.alias > b.alias);
@@ -724,27 +848,20 @@ fun narrow(rd: *core_syntax.Reader, lo: u32, hi: u32, depth: usize, c: u8, above
     ret l;
 }
 
-# the first candidate of entry `e` after `last`, or its first when none has been tried
-fun within(ix: *core_syntax.Index, e: *core_syntax.Entry, started: bool, last: core_syntax.Candidate, out: *core_syntax.Candidate) bool {
-    var lo: u32 = 0;
-    var hi: u32 = e.len;
-    for (started && lo < hi) {
-        val mid: u32 = lo + (hi - lo) / 2;
-        if (later(ix.candidates[e.first + mid], last)) { hi = mid; }
-        or                                             { lo = mid + 1; }
-    }
-    if (lo >= e.len) { ret false; }
-    @out = ix.candidates[e.first + lo];
-    ret true;
-}
-
 # the most index entries whose keys start one text. each is a prefix of the next, so they are no more than the
 # longest key is long, and the longest such run of any set's index is five
 val MAX_KEYS: u32 = 16;
 
+# an index entry whose key starts the text, and how many of its candidates have been tried
+rec Key {
+    entry: *core_syntax.Entry;
+    len:   usize;
+    tried: u32;
+}
+
 # the entries whose key starts the text at `head`, into `keys` in ascending order, answering how many there are, which
 # is more than MAX_KEYS when `keys` holds only the first of them
-fun keys_at(rd: *core_syntax.Reader, head: usize, keys: *u32) u32 {
+fun keys_at(rd: *core_syntax.Reader, head: usize, keys: *Key) u32 {
     val ix:    *core_syntax.Index = ?rd.syntax.index;
     var lo:    u32                = 0;
     var hi:    u32                = ix.len;
@@ -754,7 +871,7 @@ fun keys_at(rd: *core_syntax.Reader, head: usize, keys: *u32) u32 {
     for (lo < hi) {
         # the entry whose key ends here sorts before every longer key
         if (ix.at[lo].key[depth] == 0) {
-            if (n < MAX_KEYS) { keys[n] = lo; }
+            if (n < MAX_KEYS) { keys[n] = Key{entry: ?ix.at[lo], len: depth}; }
             n  = n + 1;
             lo = lo + 1;
         }
@@ -777,23 +894,28 @@ fun keys_at(rd: *core_syntax.Reader, head: usize, keys: *u32) u32 {
     ret n;
 }
 
-# the next candidate to try, the earliest after `last` of the `count` entries `keys` names
+# the next candidate to try, the earliest left of the `count` entries `keys` names, which each name theirs in order and
+# share none
 # ---
-# started: whether `last` is set, false for the first candidate
-# ret:     whether there is one, then in `out`
-fun next(rd: *core_syntax.Reader, keys: *u32, count: u32, started: bool, last: core_syntax.Candidate, out: *core_syntax.Candidate) bool {
+# out: the candidate
+# ret: the entry it is of, none when every candidate has been tried
+fun next(rd: *core_syntax.Reader, keys: *Key, count: u32, out: *core_syntax.Candidate) opt[*Key] {
     val ix:    *core_syntax.Index = ?rd.syntax.index;
-    var found: bool               = false;
+    var found: *Key               = nil;
     var i:     u32                = 0;
     for (i < count) {
-        var c: core_syntax.Candidate;
-        if (within(ix, ?ix.at[keys[i]], started, last, ?c) && (!found || later(@out, c))) {
-            @out  = c;
-            found = true;
-        }
+        val k: *Key = ?keys[i];
         i = i + 1;
+        if (k.tried >= k.entry.len) { cnt; }
+        val c: core_syntax.Candidate = ix.candidates[k.entry.first + k.tried];
+        if (found == nil || later(@out, c)) {
+            @out  = c;
+            found = k;
+        }
     }
-    ret found;
+    if (found == nil) { ret opt[*Key].none{}; }
+    found.tried = found.tried + 1;
+    ret opt[*Key].some{found};
 }
 
 # whether the text at `at` is `marker`, a whole token
@@ -857,60 +979,86 @@ fun markers(rd: *core_syntax.Reader) {
 # rd:  the reader over the instruction's text, its pool holding the values first and then list members
 # ret: the instruction, its values in the pool, or the refusal at its column
 pub fun instruction(rd: *core_syntax.Reader) res[inst.Inst, diagnostic.Diagnostic] {
-    var best:      Best = Best{held: false, depth: PARTIAL, refusal: diagnostic.Diagnostic{message: read.UNKNOWN_MNEMONIC, span: diagnostic.Span{start: rd.origin, len: 0}, requires: requirement.NO_ALTERNATIVES}, unmet: false, noted: PARTIAL, full: false};
-    var keyed_any: bool = false;
-    rd.at           = rd.start;
-    rd.refused.used = 0;
+    rd.at = rd.start;
     read.skip(rd);
     markers(rd);
-    val head:    usize = rd.at;
-    var last:    core_syntax.Candidate;
-    var current: core_syntax.Candidate;
-    var started: bool  = false;
+    # a name the caller states the value of is no register the text spells, so its candidates are all read
+    if (rd.named == nil) {
+        val taken:   u32                                   = rd.taken;
+        val short:   core_syntax.Short                     = rd.short;
+        var passed:  bool                                  = false;
+        val res_one: res[inst.Inst, diagnostic.Diagnostic] = candidates(rd, rd.lead, true, ?passed);
+        if (sel res_one.ok || !passed) { ret res_one; }
+        rd.taken = taken;
+        rd.short = short;
+    }
+    var passed: bool = false;
+    ret candidates(rd, rd.lead, false, ?passed);
+}
+
+# the first candidate for the text at `head`, past its form markers, that takes it, in the order of the encoder's
+# preference
+# ---
+# weigh:  whether a candidate the text rules out by what it starts with is passed over
+# passed: set where one was, so a refusal may be of another candidate than reading every one gives
+# ret:    the instruction, or the refusal of the candidate that got furthest
+fun candidates(rd: *core_syntax.Reader, head: usize, weigh: bool, passed: *bool) res[inst.Inst, diagnostic.Diagnostic] {
+    var best:      Best = Best{held: false, depth: PARTIAL, refusal: diagnostic.Diagnostic{message: read.UNKNOWN_MNEMONIC, span: diagnostic.Span{start: rd.origin, len: 0}, requires: requirement.NO_ALTERNATIVES}, unmet: false, noted: PARTIAL, full: false};
+    var keyed_any: bool = false;
+    var current:   core_syntax.Candidate;
     # the first instruction read with an operand of no size, held while the candidates after it are tried for one of
     # another size
     var opt_held: opt[inst.Inst] = opt[inst.Inst].none{};
     var kept:     [operand.MAX_OPERANDS]operand.Value;
     var where:    [operand.MAX_OPERANDS]usize;
-    var keys:     [MAX_KEYS]u32;
-    val count:    u32            = keys_at(rd, head, ?keys[0]);
+    var keys:     [MAX_KEYS]Key;
+    var words:    Words;
+    rd.refused.used = 0;
+    val count: u32 = keys_at(rd, head, ?keys[0]);
     if (count > MAX_KEYS) { ret res[inst.Inst, diagnostic.Diagnostic].err{read.refuse(rd, field.STORAGE, head, 0)}; }
-    for (next(rd, ?keys[0], count, started, last, ?current)) {
-        started = true;
-        last    = current;
-        var base: u32 = current.row;
-        if (current.alias != 0) { base = rd.syntax.aliases.at[current.alias - 1].row; }
+    for {
+        val opt_key: opt[*Key] = next(rd, ?keys[0], count, ?current);
+        if (sel opt_key.none) { brk; }
+        var a:        *core_syntax.Alias = nil;
+        var base:     u32                = current.row;
+        var template: str                = nil;
+        if (current.alias != 0) {
+            a        = ?rd.syntax.aliases.at[current.alias - 1];
+            base     = a.row;
+            template = a.template;
+        }
+        or { template = rd.syntax.forms.at[current.row]; }
         val r: *row.Row = ?rd.codec.rows.at[base];
         if (rd.cap < r.operands.len) {
             read.pool_short(rd, r.operands.len::u64);
             ret res[inst.Inst, diagnostic.Diagnostic].err{read.refuse(rd, field.STORAGE, head, 0)};
         }
-        var opt_by_row: opt[inst.Inst] = opt[inst.Inst].none{};
         rd.unsized = false;
-        if (current.alias == 0) {
-            if ((r.flags & row.DECODE_ONLY) != 0 || !keyed(rd, rd.syntax.forms.at[current.row], head)) { cnt; }
-            keyed_any  = true;
-            opt_by_row = by_row(rd, current.row, ?best);
+        if (a == nil && (r.flags & row.DECODE_ONLY) != 0) { cnt; }
+        val key:      View       = View{data: opt_key.some.entry.key, len: opt_key.some.len};
+        val opt_past: opt[usize] = past_key(rd, key, template, head);
+        if (sel opt_past.none) { cnt; }
+        keyed_any = true;
+        if (weigh && misfit(rd, r, a, template, key.len, opt_past.some, ?words)) {
+            @passed = true;
+            cnt;
         }
-        or {
-            val a: *core_syntax.Alias = ?rd.syntax.aliases.at[current.alias - 1];
-            if (!keyed(rd, a.template, head)) { cnt; }
-            keyed_any  = true;
-            opt_by_row = by_alias(rd, a, ?best);
-        }
-        if (sel opt_by_row.some) {
+        var opt_read: opt[inst.Inst] = opt[inst.Inst].none{};
+        if (a == nil) { opt_read = by_row(rd, current.row, ?best); }
+        or            { opt_read = by_alias(rd, a, ?best); }
+        if (sel opt_read.some) {
             if (sel opt_held.some) {
-                if (!same_sizes(opt_held.some.row, opt_by_row.some.row)) { ret res[inst.Inst, diagnostic.Diagnostic].err{read.refuse(rd, AMBIGUOUS_SIZE, head, read.mnemonic_end(rd, head) - head)}; }
+                if (!same_sizes(opt_held.some.row, opt_read.some.row)) { ret res[inst.Inst, diagnostic.Diagnostic].err{read.refuse(rd, AMBIGUOUS_SIZE, head, read.mnemonic_end(rd, head) - head)}; }
             }
-            or (!rd.unsized) { ret res[inst.Inst, diagnostic.Diagnostic].ok{opt_by_row.some}; }
+            or (!rd.unsized) { ret res[inst.Inst, diagnostic.Diagnostic].ok{opt_read.some}; }
             or {
                 var k: u32 = 0;
-                for (k < opt_by_row.some.count) {
-                    kept[k] = opt_by_row.some.values[k];
+                for (k < opt_read.some.count) {
+                    kept[k] = opt_read.some.values[k];
                     if (rd.spans != nil) { where[k] = rd.spans[k]; }
                     k = k + 1;
                 }
-                opt_held = opt_by_row;
+                opt_held = opt_read;
             }
         }
     }
