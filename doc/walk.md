@@ -62,7 +62,8 @@ nothing yet:
 
 - a direct jump whose relocation names a place in the function goes there
 - one to a symbol the object does not define, or to a place of the
-  function's section outside it, leaves the function, as a tail call
+  function's section outside it, leaves the function, as a tail call, which
+  the command, stating no callee, refuses when anything is secret there
 - one into another section is unread, since that code may be more of the
   function, as a cold part laid out apart is, and the walk does not read it.
   so is one to a weak external, whose fallback the link may choose
@@ -180,6 +181,18 @@ verified check
   target  linux-riscv64
   object  acc.o
   time    703us
+```
+
+## Leaving the function
+
+A call whose callee nothing states leaves every register and every address
+secret after it when anything was before. A jump out of the function is
+refused when anything is secret, and so is a system call or a hypercall
+with a secret in a register its convention reads, as `rax` or `rdi` of x86's
+`syscall`:
+
+```
+error[walk.refused] secret value passed to a callee not checked constant time in it
 ```
 
 ## Memory addresses

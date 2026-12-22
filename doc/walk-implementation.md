@@ -260,6 +260,14 @@ and everything the callee may write secret after the call. its arguments
 and reads join and refuse as any model's. the claim is the producer's, of
 the same proof as acceptance, a callee checked constant time against that
 obligation, and the walk does not check it.
+a supervisor's entry, as a system call or a hypercall, is a callee with no
+model that reads the registers the set states for it (`set.Arch.gates`), so
+a secret in any of them is refused, worded `ct.UNCHECKED`. neither it nor a
+call preserves a configuration state the set says a callee may change, as
+risc-v's `vl` and `vtype`, which the walk then does not know.
+a jump that may leave the function with no model, conditional or not, is
+refused in the same words when anything is secret, since the walk cannot tell
+which registers it hands on.
 a tail call ends its path, its target not followed as no call's is, once
 what chooses its callee is checked as any transfer's target is. it is a jump
 whose row states a function as its target, as wasm return_call, or past the
