@@ -156,9 +156,11 @@ call frame table. Windows unwind data prints as the `.xdata` and `.pdata`
 sections' bytes and their `.reloc` lines.
 
 A later section of a name already entered is opened apart by the dialect's
-unique number on ELF, as `.section .text.hot, "ax", @progbits, unique, 1`,
-or by its leader on COFF, and is refused under a dialect that keeps no two
-sections of one name apart.
+unique number on ELF, as `.section .text.hot, "ax", @progbits, unique, 1`.
+On COFF a section the link drops unless something reaches it names its
+leader, as `.section .text, "xr", one_only, name`, whether or not another
+has its name, and a plain section is one the link always keeps. A later
+section that neither states apart is refused.
 
 ### Aliases
 

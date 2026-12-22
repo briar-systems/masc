@@ -211,7 +211,8 @@ returns to the section before the current one.
   writable, `r` read only, `D` dropped by the link and `n` removed by the
   link, a section no image loads. The selections are
   `discard`, `one_only`, `same_size`, `same_contents`, `largest` and
-  `associative`.
+  `associative`. A link drops a section under a selection that nothing
+  reaches, and always keeps one with none, `.text` among them.
 
 ```
     .section .rodata, "a", @progbits
