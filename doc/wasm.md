@@ -75,7 +75,8 @@ $ masc disassemble a.wasm -t wasi-wasm32
 The printer writes every index by its number, each function's type by
 `(type x)`, its instructions flat, one per line, and each segment in its full
 form. The `$` names are not kept. Assembling the printed text again gives a
-file of the same bytes.
+file of the same bytes. Only a module prints. A relocatable object is refused,
+as [Modules](disassembly.md#modules) says.
 
 A module of fields alone, with an import and a global:
 

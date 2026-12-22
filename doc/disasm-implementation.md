@@ -99,7 +99,8 @@ directive, each held to the stream's bytes at its place. a module with text
 of its own (`stream.Module.printed`) is printed by its set from the neutral
 object and read back whole to one, and the bytes the format writes of the
 object it reads back to must be the ones it writes of the object it was
-printed from. the module holds
+printed from. a relocatable wasm object is no such module, as the text format has
+no syntax for its symbols and relocations, and is refused. the module holds
 the object's index entries as the format numbers them, and its text enters
 no section, so neither entries nor a section's kind or name are refused for
 it, and a refusal at a place of the module names its offset in the bytes

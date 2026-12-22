@@ -8,7 +8,8 @@ source. Both print text that `assemble` reads back.
 
 `disassemble` reads the object through mink's registered formats, its format
 sniffed from its magic, so any format mink converts to its neutral object
-disassembles alike. It prints, in order:
+disassembles alike, but for [a relocatable wasm object](#modules). It prints,
+in order:
 
 1. the symbols' bindings, visibilities, kinds and sizes, and the equated
    names, before any section
@@ -170,6 +171,15 @@ written as that module. A SPIR-V module prints as the statements of its one
 instruction stream, and a wasm module as its fields. Either is held to the
 bytes the format writes, so the printed text assembles to a file of the same
 bytes.
+
+A relocatable wasm object, one with a linking section as a compiler writes
+before the link, is refused. The WebAssembly text format states a module and has
+no syntax for the symbols and relocations such an object holds beside it:
+
+```
+$ masc disassemble h.o -t wasi-wasm32
+error[disasm.refused] relocatable wasm object, whose symbols and relocations the WebAssembly text format has no syntax for
+```
 
 ## listing
 
