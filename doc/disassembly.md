@@ -127,6 +127,9 @@ identity` before its label. An object that lists the symbols whose addresses
 are significant restates the list by `.addrsig` lines, and the constant-time
 ranges its mink note carries print as `.ct_begin` and `.ct_end` lines.
 
+A warning an ELF object hands the link prints as the `.gnu.warning` section
+that states it, after the other sections.
+
 Line records are restated as `.file` and `.loc` lines, a `.loc` before the
 instruction or data its row starts at, and a relocation of
 the table they make names it by its section, as `.long .debug_line`. Call
