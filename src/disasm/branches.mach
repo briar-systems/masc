@@ -1,0 +1,131 @@
+# the branches of a disassembly the assembler lays out from their shortest rows, and which of them it grows by itself
+#
+# an assembler starts every branch in its shortest row and grows the ones whose targets stay out of reach
+# (`masc.build.layout`), so a branch written bare reads back to the length the object holds only when that growth
+# reaches it. the object may hold it longer, as its assembler was asked to, or laid the code out another way. whether it
+# grows turns on every other branch between it and its target, each of which may be shorter too, so the layout is run
+# once over a section's branches before its text is written, and a branch it leaves short is written by the marker or
+# the narrower selection that keeps it long. the ones that grow still do once the others are kept long, since that only
+# moves targets away.
+
+use masc.build.encode;
+use masc.build.layout;
+use masc.core.operand;
+use masc.core.relax;
+use masc.disasm.api.MEMORY;
+use masc.disasm.decode.target_of;
+use masc.disasm.model.Branch;
+use masc.disasm.model.Disasm;
+use masc.disasm.model.Step;
+use masc.disasm.object.first_site;
+use masc.disasm.object.reloc_of;
+use masc.disasm.output.held;
+use masc.disasm.output.whole;
+use masc.disasm.verify.apart;
+use masc.disasm.verify.own_place;
+use mink.base.fail;
+use mink_object: mink.model.object;
+use std.collections.vector;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.size.usize;
+
+# the place the instruction of the first step in `section` branches to through its operand `k`, as the assembler
+# measures it reading the text back: the place a relocation of it names, or the one its distance reaches with none. none
+# where only the linker knows the distance
+fun destination(d: *Disasm, section: u32, k: u8) opt[u64] {
+    val st:     *Step    = ?d.steps[0];
+    var opt_to: opt[u64] = opt[u64].none{};
+    var linked: bool     = false;
+    var j:      usize    = first_site(d, section, st.at);
+    for (j < d.sites.len && d.sites.data[j].section == section && d.sites.data[j].offset < st.at + st.len::u64) {
+        val r:   *mink_object.Reloc = reloc_of(d, ?d.sites.data[j]);
+        val off: usize              = (d.sites.data[j].offset - st.at)::usize;
+        j = j + 1;
+        # a marker names nothing
+        if (sel r.target.none)                    { cnt; }
+        if (linked || !layout.folds_kind(r.kind)) { ret opt[u64].none{}; }
+        linked = true;
+        val opt_place: opt[u64] = own_place(d, r, section, false);
+        if (sel opt_place.none) { ret opt[u64].none{}; }
+        val to: i64 = opt_place.some:~i64 - encode.bias(st.ins.row, st.len, k::usize, off, r.kind);
+        if (to >= 0) { opt_to = opt[u64].some{to:~u64}; }
+    }
+
+    val v: operand.Value = st.values.data[k];
+    if (sel v.relative) {
+        if (!linked) { opt_to = target_of(st.at, st.len, ?st.ins.row.operands.at[k], v.relative); }
+    }
+    if (sel opt_to.none)                       { ret opt_to; }
+    if (apart(d, section, st.at, opt_to.some)) { ret opt[u64].none{}; }
+    ret opt_to;
+}
+
+# the instruction of the first step in `section` of `size` bytes added to the branches when the assembler starts it in a
+# shorter row
+pub fun branch_noted(d: *Disasm, section: u32, size: u64) err[fail.Fail] {
+    val st:         *Step             = ?d.steps[0];
+    val opt_origin: opt[relax.Origin] = relax.origin(d.s.codec, d.v, d.s.relax, ?st.ins, ?d.bytes, ?d.fixups);
+    if (sel opt_origin.none)           { ret err[fail.Fail].ok{}; }
+    if (opt_origin.some.len >= st.len) { ret err[fail.Fail].ok{}; }
+    val opt_to: opt[u64] = destination(d, section, opt_origin.some.target);
+    if (sel opt_to.none)    { ret err[fail.Fail].ok{}; }
+    if (opt_to.some > size) { ret err[fail.Fail].ok{}; }
+
+    val b: Branch = Branch{section: section, at: st.at, len: st.len::u64, target: opt_to.some, of: opt_origin.some.of, short: opt_origin.some.len::u64};
+    if (!held(vector.push[Branch](?d.branches, b))) { ret whole(MEMORY); }
+    ret err[fail.Fail].ok{};
+}
+
+# how many bytes the `count` branches at `branches` before place `to` are shorter by than the object holds them, by the
+# running sums `given`
+fun given_before(branches: *Branch, count: usize, given: *u64, to: u64) u64 {
+    var lo: usize = 0;
+    var hi: usize = count;
+    for (lo < hi) {
+        val mid: usize = lo + (hi - lo) / 2;
+        if (branches[mid].at < to) { lo = mid + 1; }
+        or                         { hi = mid; }
+    }
+    ret given[lo];
+}
+
+# which of the branches from the `first` on, those of one section in place order, the assembler grows to the length the
+# object holds, laying them out as it does: each short until its target is out of its reach, over again until none grows
+pub fun branches_grown(d: *Disasm, first: usize) err[fail.Fail] {
+    val count: usize = d.branches.len - first;
+    if (count == 0) { ret err[fail.Fail].ok{}; }
+    val branches: *Branch            = ?d.branches.data[first];
+    var given:    vector.Vector[u64] = vector.init[u64](d.a);
+    fin { vector.dnit[u64](?given); }
+    if (!held(vector.reserve[u64](?given, count + 1))) { ret whole(MEMORY); }
+
+    for {
+        # the bytes the branches before each one are short by, and before the section's end
+        var short: u64   = 0;
+        var k:     usize = 0;
+        for (k < count) {
+            given.data[k] = short;
+            if (!branches[k].grows) { short = short + branches[k].len - branches[k].short; }
+            k = k + 1;
+        }
+        given.data[count] = short;
+
+        var moved: bool = false;
+        k = 0;
+        for (k < count) {
+            val b: *Branch = ?branches[k];
+            if (!b.grows) {
+                val from: u64 = b.at - given.data[k];
+                val to:   u64 = b.target - given_before(branches, count, given.data, b.target);
+                b.grows = relax.far(d.s.codec, b.of, to:~i64 - from:~i64, b.short::usize);
+                moved   = moved || b.grows;
+            }
+            k = k + 1;
+        }
+        if (!moved) { ret err[fail.Fail].ok{}; }
+    }
+}

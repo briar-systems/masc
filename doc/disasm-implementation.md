@@ -19,7 +19,17 @@ resumes where the processor would, as x86's `c1 c1 01`, which `rol ecx, 1`
 reads to the shorter d1 row, is `.byte 0xc1, 0xc1, 0x01` then
 `# rol ecx, 1`, and bytes no row decodes in the set's parcels. either is
 refused where the set's dialect has no one-byte data directive, as
-spir-v's. a set
+spir-v's.
+
+an assembler lays the branches of a section out together, each from its
+shortest form and grown while its target is out of reach, so whether a bare
+branch reads back to the length the object holds turns on the branches around
+it. that layout is run over each section before its text is written
+(`masc.disasm.branches`), and a branch it leaves shorter than the object holds
+is written so it stays long, by x86's `{disp32}` or under risc-v's
+`.option norvc`.
+
+a set
 with a typed stream is read under a stream begun with the disassembly, to
 which every statement that reads back adds what it defines, so the
 statements after it read as the assembler read them. a relocation
