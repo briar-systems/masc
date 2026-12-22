@@ -1,0 +1,621 @@
+# the numbers of an aarch64 row's operands, fitted to the bits of their fields
+#
+# the operands topic states a number as an expression over fields, which reads as an affine function of the bits the
+# row leaves free. a register takes its first number, range and exclusions from it, an immediate its bits, scale, bias
+# and sign, and both the slices that place its bits in the instruction.
+
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.StrError;
+use std.types.string.str;
+use std.types.string.str_copy_slice;
+use std.types.string.str_len;
+
+use A: std.allocator;
+use std.collections.sort;
+use std.collections.vector;
+use std.math.bits.ctz;
+
+use masc.core.field;
+use masc.core.operand;
+
+use gen.diag;
+use gen.isa.aarch64.expr;
+use gen.isa.aarch64.mapped;
+use gen.isa.aarch64.mapping.mapper;
+use gen.isa.aarch64.operands;
+
+# the refusals of this stage
+pub val NO_RANGE:  str = "immediate range is no block of its bits";
+pub val NO_CUBE:   str = "number by other fields has no cube the row's bits decide";
+pub val NOT_POWER: str = "number's bits weigh no distinct powers of two";
+pub val GAPPED:    str = "immediate's bits leave a gap in its value";
+pub val NEGATIVE:  str = "register number is negative";
+
+# the free bits of `places` under `mask`, from the high bit
+pub fun free(places: *vector.Vector[u8], mask: u64, out: *vector.Vector[u8], m: *mapper.Mapper) {
+    var i: usize = 0;
+    for (i < places.len) {
+        if (((mask >> places.data[i]::u64) & 1) == 0) { mapper.pushed(m, vector.push[u8](out, places.data[i])); }
+        i = i + 1;
+    }
+}
+
+# the slices of a value whose bits from `lo` up lie at `free`, its high bit first, inverted when `invert` holds
+pub fun slices(m: *mapper.Mapper, free: *vector.Vector[u8], lo: u8, invert: bool, out: *vector.Vector[field.Slice]) {
+    val n: usize = free.len;
+    var i: usize = 0;
+    for (i < n) {
+        # a run of positions falling by one from i
+        var end: usize = i + 1;
+        for (end < n && free.data[end] + 1 == free.data[end - 1]) { end = end + 1; }
+        val low:   u8 = free.data[end - 1];
+        val vbit:  u8 = (n - end)::u8 + lo;
+        val count: u8 = (end - i)::u8;
+        mapper.pushed(m, vector.push[field.Slice](out, field.Slice{operand: 0, part: field.NUMBER, lo: vbit, len: count, at: low, invert: invert}));
+        i = end;
+    }
+}
+
+# the exponent of `n`, a power of two, -1 when it is none
+fun exponent(n: u64) i32 {
+    var e: i32 = 0;
+    for (e < 64) {
+        if ((1::u64 << e::u64) == n) { ret e; }
+        e = e + 1;
+    }
+    ret -1;
+}
+
+# the instruction bits of `name`, a field or a slice `F[hi:lo]` or `F[b]` of one, from the high bit
+fun slice_places(m: *mapper.Mapper, name: str, out: *vector.Vector[u8]) {
+    val len:  usize = str_len(name);
+    var open: usize = 0;
+    for (open < len && name[open] != '[') { open = open + 1; }
+    if (open == len) {
+        if (!expr.places(m.ins, name, out)) { mapper.fail(m, mapper.NO_FIELD, name); }
+        ret;
+    }
+    val res_base: res[str, StrError] = str_copy_slice(m.alloc, name, 0, open);
+    if (sel res_base.err) {
+        mapper.fail(m, diag.MEMORY, nil);
+        ret;
+    }
+    var all: vector.Vector[u8] = vector.init[u8](m.alloc);
+    if (!expr.places(m.ins, res_base.ok, ?all)) {
+        mapper.fail(m, mapper.NO_FIELD, name);
+        ret;
+    }
+    var hi: usize = 0;
+    var k:  usize = open + 1;
+    for (name[k] >= '0' && name[k] <= '9') {
+        hi = hi * 10 + (name[k] - '0')::usize;
+        k  = k + 1;
+    }
+    var lo: usize = hi;
+    if (name[k] == ':') {
+        k  = k + 1;
+        lo = 0;
+        for (name[k] >= '0' && name[k] <= '9') {
+            lo = lo * 10 + (name[k] - '0')::usize;
+            k  = k + 1;
+        }
+    }
+    if (hi >= all.len || lo > hi) {
+        mapper.fail(m, mapper.NO_FIELD, name);
+        ret;
+    }
+    var b: usize = hi + 1;
+    for (b > lo) {
+        b = b - 1;
+        mapper.pushed(m, vector.push[u8](out, all.data[all.len - 1 - b]));
+    }
+}
+
+# the bits of `fields` the row leaves free and fixes, as a pattern from the high bit: 0, 1 or x
+fun pattern_of(m: *mapper.Mapper, row: *mapped.Row, fields: *vector.Vector[str]) str {
+    var places: vector.Vector[u8] = vector.init[u8](m.alloc);
+    var f:      usize             = 0;
+    for (f < fields.len) {
+        slice_places(m, fields.data[f], ?places);
+        f = f + 1;
+    }
+    val res_allocate: res[*u8, A.Error] = A.allocate[u8](m.alloc, places.len + 1);
+    if (sel res_allocate.err) {
+        mapper.fail(m, diag.MEMORY, nil);
+        ret "";
+    }
+    var i: usize = 0;
+    for (i < places.len) {
+        val at: u64 = places.data[i]::u64;
+        var c:  u8  = 'x';
+        if (((row.mask >> at) & 1) != 0) {
+            c = '0';
+            if (((row.fixed >> at) & 1) != 0) { c = '1'; }
+        }
+        res_allocate.ok[i] = c;
+        i                  = i + 1;
+    }
+    res_allocate.ok[places.len] = 0;
+    ret res_allocate.ok;
+}
+
+# whether cube `cube` holds every value of `bits`, false when it holds none, and `open` set when it holds some only
+fun cube_holds(bits: str, cube: str, open: *bool) bool {
+    if (str_len(bits) != str_len(cube)) { ret false; }
+    var some: bool  = false;
+    var i:    usize = 0;
+    for (bits[i] != 0) {
+        val b: u8 = bits[i];
+        val c: u8 = cube[i];
+        if (c != 'x') {
+            if (b == 'x') { some = true; }
+            or (b != c)   { ret false; }
+        }
+        i = i + 1;
+    }
+    if (some) {
+        @open = true;
+        ret false;
+    }
+    ret true;
+}
+
+# whether cube `cube` and the row's bits `bits` agree wherever both fix a bit
+fun cube_agrees(bits: str, cube: str) bool {
+    if (str_len(bits) != str_len(cube)) { ret false; }
+    var i: usize = 0;
+    for (bits[i] != 0) {
+        if (bits[i] != 'x' && cube[i] != 'x' && bits[i] != cube[i]) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# the bits `cube` fixes of `fields` fixed in row `row`
+fun fix_bits(m: *mapper.Mapper, row: *mapped.Row, fields: *vector.Vector[str], cube: str) {
+    var places: vector.Vector[u8] = vector.init[u8](m.alloc);
+    var f:      usize             = 0;
+    for (f < fields.len) {
+        slice_places(m, fields.data[f], ?places);
+        f = f + 1;
+    }
+    var i: usize = 0;
+    for (i < places.len) {
+        val bit: u64 = 1::u64 << places.data[i]::u64;
+        if (cube[i] != 'x') {
+            row.mask = row.mask | bit;
+            if (cube[i] == '1') { row.fixed = row.fixed | bit; }
+        }
+        i = i + 1;
+    }
+}
+
+# the expression of fact `f` over row `row`: the cube its by fields' bits decide, its stated value, or its fields'
+# bits `fields` alone
+pub fun number_expr(m: *mapper.Mapper, row: *mapped.Row, f: *operands.Fact, fields: *vector.Vector[str]) *expr.Expr {
+    if (f.by.len > 0) {
+        val bits:  str        = pattern_of(m, row, ?f.by);
+        var found: *expr.Expr = nil;
+        var open:  bool       = false;
+        var i:     usize      = 0;
+        for (i < f.cubes.len) {
+            if (cube_holds(bits, f.cubes.data[i].bits, ?open)) {
+                if (found != nil) { open = true; }
+                found = ?f.cubes.data[i].value;
+            }
+            i = i + 1;
+        }
+        if (found != nil && !open) { ret found; }
+        # the one cube the row's bits do not refuse, its bits the row leaves open then fixed by the row, as ext's
+        # imm4[3] that a 64-bit row holds 0 since its other value is reserved
+        var only: i64 = -1;
+        i = 0;
+        for (i < f.cubes.len) {
+            if (cube_agrees(bits, f.cubes.data[i].bits)) {
+                if (only >= 0) {
+                    mapper.fail(m, NO_CUBE, f.rule);
+                    ret nil;
+                }
+                only = i::i64;
+            }
+            i = i + 1;
+        }
+        if (only < 0) {
+            mapper.fail(m, NO_CUBE, f.rule);
+            ret nil;
+        }
+        fix_bits(m, row, ?f.by, f.cubes.data[only::usize].bits);
+        ret ?f.cubes.data[only::usize].value;
+    }
+    if (f.valued) { ret ?f.value; }
+    # the fields alone, the by fields left out
+    val res_of_fields: res[expr.Expr, str] = expr.of_fields(m.alloc, fields, f.use != operands.REGISTER && f.sign == operand.SIGNED);
+    if (sel res_of_fields.err) {
+        mapper.fail(m, res_of_fields.err, f.rule);
+        ret nil;
+    }
+    val res_allocate: res[*expr.Expr, A.Error] = A.allocate[expr.Expr](m.alloc, 1);
+    if (sel res_allocate.err) {
+        mapper.fail(m, diag.MEMORY, nil);
+        ret nil;
+    }
+    @res_allocate.ok = res_of_fields.ok;
+    ret res_allocate.ok;
+}
+
+# `e` over row `row`'s free bits
+pub fun affine_of(m: *mapper.Mapper, row: *mapped.Row, e: *expr.Expr, rule: str) expr.Affine {
+    val res_affine: res[expr.Affine, str] = expr.affine(m.alloc, e, m.ins, row.fixed, row.mask);
+    if (sel res_affine.err) {
+        mapper.fail(m, res_affine.err, rule);
+        ret expr.Affine{constant: 0, terms: vector.init[expr.Term](m.alloc)};
+    }
+    ret res_affine.ok;
+}
+
+# a free bit's place in a value: the value bit `bit` lies at instruction bit `at`
+rec Placed {
+    bit: u8;
+    at:  u8;
+}
+
+fun by_bit(a: *Placed, b: *Placed) i64 {
+    if (a.bit > b.bit) { ret -1; }
+    if (a.bit < b.bit) { ret 1; }
+    ret 0;
+}
+
+# the value bits of `aff`'s terms, each weight a distinct power of two times `sign`, highest first, the bits from `lo`
+# up numbered from 0. false when a weight is no such power
+fun placed(m: *mapper.Mapper, aff: *expr.Affine, sign: i64, skip: i64, out: *vector.Vector[Placed]) bool {
+    var i: usize = 0;
+    for (i < aff.terms.len) {
+        val t: expr.Term = aff.terms.data[i];
+        if (i::i64 != skip) {
+            val w: i64 = t.weight * sign;
+            if (w <= 0) { ret false; }
+            val e: i32 = exponent(w:~u64);
+            if (e < 0) { ret false; }
+            mapper.pushed(m, vector.push[Placed](out, Placed{bit: e::u8, at: t.at}));
+        }
+        i = i + 1;
+    }
+    sort.sort_by[Placed](out.data, out.len, by_bit);
+    i = 1;
+    for (i < out.len) {
+        if (out.data[i].bit == out.data[i - 1].bit) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# the slices of value bits `ps`, a scaled number's zero low bits counted, inverted when `invert` holds
+fun slices_of(m: *mapper.Mapper, ps: *vector.Vector[Placed], invert: bool, out: *vector.Vector[field.Slice]) {
+    val n: usize = ps.len;
+    var i: usize = 0;
+    for (i < n) {
+        var end: usize = i + 1;
+        for (end < n && ps.data[end].bit + 1 == ps.data[end - 1].bit && ps.data[end].at + 1 == ps.data[end - 1].at) { end = end + 1; }
+        val last: Placed = ps.data[end - 1];
+        mapper.pushed(m, vector.push[field.Slice](out, field.Slice{operand: 0, part: field.NUMBER, lo: last.bit, len: (end - i)::u8, at: last.at, invert: invert}));
+        i = end;
+    }
+}
+
+# register operand `out` of fact `f` numbered by `aff`: its first number, range, exclusions and slices
+pub fun fit_register(m: *mapper.Mapper, aff: *expr.Affine, f: *operands.Fact, total: u64, out: *mapped.Operand) {
+    var ps: vector.Vector[Placed] = vector.init[Placed](m.alloc);
+    if (!placed(m, aff, 1, -1, ?ps)) {
+        mapper.fail(m, NOT_POWER, f.rule);
+        ret;
+    }
+    if (aff.constant < 0) {
+        mapper.fail(m, NEGATIVE, f.rule);
+        ret;
+    }
+    out.first = aff.constant::u32;
+    var held: u64   = 0;
+    var top:  u32   = 0;
+    var i:    usize = 0;
+    for (i < ps.len) {
+        held = held | (1::u64 << ps.data[i].bit::u64);
+        if (ps.data[i].bit::u32 + 1 > top) { top = ps.data[i].bit::u32 + 1; }
+        i = i + 1;
+    }
+    val reach: u64 = 1::u64 << top::u64;
+    var count: u64 = reach;
+    if (out.first::u64 + count > total) {
+        if (out.first::u64 >= total) {
+            mapper.fail(m, NEGATIVE, f.rule);
+            ret;
+        }
+        count = total - out.first::u64;
+    }
+    if (out.first > 0 || count < total) { out.count = count::u32; }
+    var d: u64 = 0;
+    for (d < count) {
+        val n: u64 = out.first::u64 + d;
+        if ((d & ~held) != 0 || (n % f.step::u64) != 0) { mapper.pushed(m, vector.push[u32](?out.excluded, n::u32)); }
+        d = d + 1;
+    }
+    slices_of(m, ?ps, false, ?out.slices);
+}
+
+# immediate operand `out` numbered by `aff`: its sign, scale, bias and slices, a range held to a block of its bits
+pub fun fit_immediate(m: *mapper.Mapper, row: *mapped.Row, aff: *expr.Affine, f: *operands.Fact, ranged: bool, out: *mapped.Operand) {
+    # a value an odd number times a number of its bits, as ld3's `3*SInt(imm4)`, is a multiple
+    val q: i64 = odd_factor(aff);
+    if (q > 1) {
+        fit_multiple(m, row, aff, f, q, out);
+        ret;
+    }
+    # the sign: every weight positive, one negative top bit of a signed number, or every weight negative
+    var neg:  usize = 0;
+    var low:  i64   = -1;
+    var high: i64   = 0;
+    var top:  i64   = -1;
+    var i:    usize = 0;
+    for (i < aff.terms.len) {
+        val w: i64 = aff.terms.data[i].weight;
+        if (w < 0) {
+            neg = neg + 1;
+            if (top < 0 || aff.terms.data[top::usize].weight > w) { top = i::i64; }
+        }
+        i = i + 1;
+    }
+    var sign:   operand.Sign = operand.UNSIGNED;
+    var invert: bool         = false;
+    var by:     i64          = 1;
+    var skip:   i64          = -1;
+    if (neg == aff.terms.len && neg > 0) {
+        invert = true;
+        by     = -1;
+    }
+    or (neg == 1 && aff.terms.len > 1) {
+        sign = operand.SIGNED;
+        skip = top;
+    }
+    or (neg == 1 && aff.terms.len == 1 && f.sign == operand.SIGNED) {
+        sign = operand.SIGNED;
+        skip = top;
+    }
+    or (neg > 0) {
+        mapper.fail(m, NOT_POWER, f.rule);
+        ret;
+    }
+    var ps: vector.Vector[Placed] = vector.init[Placed](m.alloc);
+    if (!placed(m, aff, by, skip, ?ps)) {
+        mapper.fail(m, NOT_POWER, f.rule);
+        ret;
+    }
+    if (skip >= 0) {
+        val w: i64 = -aff.terms.data[skip::usize].weight;
+        val e: i32 = exponent(w:~u64);
+        if (e < 0) {
+            mapper.fail(m, NOT_POWER, f.rule);
+            ret;
+        }
+        mapper.pushed(m, vector.push[Placed](?ps, Placed{bit: e::u8, at: aff.terms.data[skip::usize].at}));
+        sort.sort_by[Placed](ps.data, ps.len, by_bit);
+    }
+    var scale: u8 = 0;
+    if (ps.len > 0) { scale = ps.data[ps.len - 1].bit; }
+    i = 0;
+    for (i < ps.len) {
+        if (ps.data[i].bit != scale + (ps.len - 1 - i)::u8) {
+            mapper.fail(m, GAPPED, f.rule);
+            ret;
+        }
+        i = i + 1;
+    }
+    var bias: i64 = aff.constant;
+    if (invert) {
+        i = 0;
+        for (i < aff.terms.len) {
+            bias = bias + aff.terms.data[i].weight;
+            i    = i + 1;
+        }
+    }
+    out.immediate = operand.Immediate{bits: ps.len::u8 + scale, sign: sign, scale: scale, bias: bias, fixup: operand.NO_FIXUP, format: operand.INTEGER, excluded: operand.NO_INTEGERS};
+    if (ranged && f.ranged) { block(m, row, f, invert, ?ps, out); }
+    if (m.failed)           { ret; }
+    slices_of(m, ?ps, invert, ?out.slices);
+}
+
+# the odd factor every weight of `aff` shares, 1 for none
+fun odd_factor(aff: *expr.Affine) i64 {
+    var g: i64   = 0;
+    var i: usize = 0;
+    for (i < aff.terms.len) {
+        var w: i64 = aff.terms.data[i].weight;
+        if (w < 0) { w = -w; }
+        var a: i64 = g;
+        var b: i64 = w;
+        for (b != 0) {
+            val r: i64 = a % b;
+            a = b;
+            b = r;
+        }
+        g = a;
+        i = i + 1;
+    }
+    if (g == 0) { ret 1; }
+    ret g >> ctz(g::u64)::u32;
+}
+
+# immediate operand `out` numbered by `aff`, whose weights share the odd factor `q`: a value q times a number of its
+# bits, which the multiple field kind divides by q, its other values excluded
+fun fit_multiple(m: *mapper.Mapper, row: *mapped.Row, aff: *expr.Affine, f: *operands.Fact, q: i64, out: *mapped.Operand) {
+    var inner: expr.Affine = expr.Affine{constant: 0, terms: vector.init[expr.Term](m.alloc)};
+    var i:     usize       = 0;
+    for (i < aff.terms.len) {
+        mapper.pushed(m, vector.push[expr.Term](?inner.terms, expr.Term{at: aff.terms.data[i].at, weight: aff.terms.data[i].weight / q}));
+        i = i + 1;
+    }
+    fit_immediate(m, row, ?inner, f, false, out);
+    if (m.failed) { ret; }
+    val n:      operand.Immediate = out.immediate;
+    val len:    u8                = n.bits - n.scale;
+    val signed: bool              = n.sign == operand.SIGNED;
+    var least:  i64               = 0;
+    var most:   i64               = (1::i64 << len::i64) - 1;
+    if (signed) {
+        least = -(1::i64 << (len - 1)::i64);
+        most  = (1::i64 << (len - 1)::i64) - 1;
+    }
+    # the bits of q times the number: the fewest that hold q times each end
+    var wide: u8 = 1;
+    for (wide < 62 && !(fits(least * q, wide, signed) && fits(most * q, wide, signed))) { wide = wide + 1; }
+    val bias: i64 = aff.constant + n.bias;
+    if (f.ranged && (f.lo != bias + ((least * q) << n.scale::i64) || f.hi != bias + ((most * q) << n.scale::i64))) {
+        mapper.fail(m, NO_RANGE, f.rule);
+        ret;
+    }
+    var lo: i64 = 0;
+    var hi: i64 = (1::i64 << wide::i64) - 1;
+    if (signed) {
+        lo = -(1::i64 << (wide - 1)::i64);
+        hi = (1::i64 << (wide - 1)::i64) - 1;
+    }
+    if (hi - lo + 1 - (most - least + 1) > MAX_EXCLUDED) {
+        mapper.fail(m, NO_RANGE, f.rule);
+        ret;
+    }
+    var d: i64 = lo;
+    for (d <= hi) {
+        if (d % q != 0 || d / q < least || d / q > most) { mapper.pushed(m, vector.push[i64](?out.excluded_values, bias + (d << n.scale::i64))); }
+        d = d + 1;
+    }
+    out.immediate.bits = wide + n.scale;
+    out.immediate.bias = bias;
+    out.kind           = mapped.MULTIPLE_KIND;
+    var sign: u64 = 0;
+    if (signed) { sign = 1; }
+    out.param = q:~u64 | (len::u64 << 8) | (sign << 16);
+}
+
+# whether `v` is a number of `bits` bits, two's complement when `signed`
+fun fits(v: i64, bits: u8, signed: bool) bool {
+    if (signed) { ret v >= -(1::i64 << (bits - 1)::i64) && v < (1::i64 << (bits - 1)::i64); }
+    ret v >= 0 && v < (1::i64 << bits::i64);
+}
+
+# the most values outside its range an immediate excludes rather than its range being a block of its bits
+val MAX_EXCLUDED: i64 = 256;
+
+# the range of immediate `out` held to its bits `ps`: a range that is a block of its encodings fixes the bits every
+# value in it shares in the row, taking them out of `ps` and moving the bias by what they hold, and any other range
+# excludes the values its bits hold beyond it. refused when it excludes more than MAX_EXCLUDED
+fun block(m: *mapper.Mapper, row: *mapped.Row, f: *operands.Fact, invert: bool, ps: *vector.Vector[Placed], out: *mapped.Operand) {
+    val imm:   *operand.Immediate = ?out.immediate;
+    val n:     usize              = ps.len;
+    val sc:    i64                = imm.scale::i64;
+    var least: i64                = 0;
+    var most:  i64                = (1::i64 << n::i64) - 1;
+    if (imm.sign == operand.SIGNED) {
+        least = -(1::i64 << (n - 1)::i64);
+        most  = (1::i64 << (n - 1)::i64) - 1;
+    }
+    # a range stated over every use holds in a row only as far as the row's bits reach, as tbz's 0 to 63 is 0 to 31
+    # where b5 is fixed
+    var dlo: i64 = (f.lo - imm.bias) >> sc;
+    var dhi: i64 = (f.hi - imm.bias) >> sc;
+    if (((f.lo - imm.bias) & ((1::i64 << sc) - 1)) != 0 || dlo > most || dhi < least) {
+        mapper.fail(m, NO_RANGE, f.rule);
+        ret;
+    }
+    if (dlo < least)                 { dlo = least; }
+    if (dhi > most)                  { dhi = most; }
+    if (dlo == least && dhi == most) { ret; }
+    # a block of patterns: within one sign, the patterns of a run of values are a run of patterns
+    var fmin: u64 = 0;
+    var fmax: u64 = 0;
+    var k:    i32 = -1;
+    if (!(imm.sign == operand.SIGNED && dlo < 0 && dhi >= 0)) {
+        val ones: u64 = field.ones(n::u8);
+        fmin = dlo:~u64 & ones;
+        fmax = dhi:~u64 & ones;
+        if (invert) {
+            fmin = ~(dhi:~u64) & ones;
+            fmax = ~(dlo:~u64) & ones;
+        }
+        val span: u64 = fmax - fmin + 1;
+        k = exponent(span);
+        if (k >= 0 && (fmin & (span - 1)) != 0) { k = -1; }
+    }
+    if (k < 0) {
+        # no block: the values outside the range excluded
+        if ((most - least) - (dhi - dlo) > MAX_EXCLUDED) {
+            mapper.fail(m, NO_RANGE, f.rule);
+            ret;
+        }
+        var ex: vector.Vector[i64] = vector.init[i64](m.alloc);
+        var d:  i64                = least;
+        for (d <= most) {
+            if (d < dlo || d > dhi) { mapper.pushed(m, vector.push[i64](?ex, imm.bias + (d << sc))); }
+            d = d + 1;
+        }
+        out.excluded_values = ex;
+        ret;
+    }
+    val hb:  u64   = fmin >> k::u64;
+    val top: usize = n - k::usize;
+    var i:   usize = 0;
+    for (i < top) {
+        val at: u64 = ps.data[i].at::u64;
+        val b:  u64 = (hb >> (top - 1 - i)::u64) & 1;
+        row.mask  = row.mask | (1::u64 << at);
+        row.fixed = row.fixed | (b << at);
+        i         = i + 1;
+    }
+    # the value the fixed bits add
+    var d: u64 = hb;
+    if (invert) { d = ~hb & field.ones(top::u8); }
+    var add: i64 = d:~i64;
+    if (imm.sign == operand.SIGNED && ((d >> (top - 1)::u64) & 1) != 0) { add = add - (1::i64 << top::i64); }
+    imm.bias = imm.bias + (add << (k::i64 + sc));
+    imm.sign = operand.UNSIGNED;
+    imm.bits = k::u8 + imm.scale;
+    var kept: usize = 0;
+    i = top;
+    for (i < n) {
+        ps.data[kept] = ps.data[i];
+        kept          = kept + 1;
+        i             = i + 1;
+    }
+    vector.truncate[Placed](ps, kept);
+}
+
+# immediate operand `out` an alias's derivation computes: a number of the fact's bits and sign with no slices, the
+# values of its bits outside its range excluded
+pub fun derived_immediate(m: *mapper.Mapper, f: *operands.Fact, out: *mapped.Operand) {
+    out.immediate.bits = f.derived;
+    out.immediate.sign = f.sign;
+    if (!f.ranged) { ret; }
+    var lo: i64 = 0;
+    var hi: i64 = 0;
+    if (f.derived < 63) {
+        hi = (1::i64 << f.derived::i64) - 1;
+        if (f.sign == operand.SIGNED) {
+            lo = 0 - (1::i64 << (f.derived - 1)::i64);
+            hi = (1::i64 << (f.derived - 1)::i64) - 1;
+        }
+    }
+    or {
+        mapper.fail(m, NO_RANGE, f.rule);
+        ret;
+    }
+    if (f.lo < lo || f.hi > hi || (f.lo - lo) + (hi - f.hi) > MAX_EXCLUDED) {
+        mapper.fail(m, NO_RANGE, f.rule);
+        ret;
+    }
+    var v: i64 = lo;
+    for (v <= hi) {
+        if (v < f.lo || v > f.hi) { mapper.pushed(m, vector.push[i64](?out.excluded_values, v)); }
+        v = v + 1;
+    }
+}
