@@ -212,6 +212,45 @@ pub rec Use {
 # its bytes
 pub val UNCOUNTED: u32 = 0xffff_ffff;
 
+# a symbolic operand of an instruction of a block, as an encode wrote it
+# ---
+# at:      the label at the first instruction its statement wrote
+# step:    how many instructions the statement wrote before it, a sequence's counted one by one
+# operand: the operand of that instruction it fills, of the row it was written in before the builder relaxes it
+# symbol:  what fills it: a label of the builder, named where the block's text or a location names it and nameless for
+#          a place of the block, what it adds and the fixup kind it is applied as, the operand's default where the text
+#          states none
+pub rec Reference {
+    at:      build_state.Label;
+    step:    u32;
+    operand: u8;
+    symbol:  operand.Symbol;
+}
+
+# what an encode wrote, which a consumer that reads the code again tells its instructions apart by
+# ---
+# steps:      how many instructions the block wrote, each one the set decodes, or UNCOUNTED where a data directive stops
+#             the count
+# uses:       each instruction that names an operand, up to the first data directive, whose bytes no count of
+#             instructions follows
+# references: each symbolic operand, in the order of the code, a jump to a symbol the text names among them
+pub rec Encoded {
+    steps:      u32;
+    uses:       vector.Vector[Use];
+    references: vector.Vector[Reference];
+}
+
+# nothing written yet, `encoded_dnit` gives it back
+pub fun encoded_init(a: *A.Allocator) Encoded {
+    ret Encoded{steps: 0, uses: vector.init[Use](a), references: vector.init[Reference](a)};
+}
+
+# the storage of `e` given back
+pub fun encoded_dnit(e: *Encoded) {
+    vector.dnit[Use](?e.uses);
+    vector.dnit[Reference](?e.references);
+}
+
 pub val UNAVAILABLE: str = "inline assembly is not available on this instruction set";
 pub val UNDECLARED:  str = "the block declares no operand of this name";
 pub val OUTSIDE:     str = "the instruction does not admit every value of this operand's constraint here";
@@ -2385,9 +2424,33 @@ fun encode_datum(g: *Reading, it: *Item) err[build_refusal.Refusal] {
     ret err[build_refusal.Refusal].ok{};
 }
 
+# the symbolic operands of the instructions `ex` of a statement about to be written at the cursor, their symbols labels of
+# the builder, kept in `out`
+fun referred(g: *Reading, ex: *relax.Expansion, places: *Places, out: *vector.Vector[Reference]) err[build_refusal.Refusal] {
+    var i: u32 = 0;
+    for (i < ex.count) {
+        val step: *relax.Emitted = ?ex.steps[i];
+        var k:    u32            = 0;
+        for (k < step.row.operands.len) {
+            val opt_symbol: opt[operand.Symbol] = operand.symbol_of(?step.values[k]);
+            if (sel opt_symbol.some) {
+                val res_at: res[u32, build_refusal.Refusal] = bound_at(g, core_syntax.HERE, places);
+                if (sel res_at.err) { ret err[build_refusal.Refusal].err{res_at.err}; }
+                var made: Reference = Reference{at: res_at.ok, step: i, operand: k::u8, symbol: opt_symbol.some};
+                if (made.symbol.fixup == operand.NO_FIXUP) { made.symbol.fixup = operand.value_fixup(?step.row.operands.at[k], ?step.values[k]); }
+                val res_pushed: res[usize, A.Error] = vector.push[Reference](out, made);
+                if (sel res_pushed.err) { ret refused(field.MEMORY); }
+            }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    ret err[build_refusal.Refusal].ok{};
+}
+
 # instruction statement `it` read with every name its location and written at the cursor under the builder's context,
-# how many instructions it wrote into `count`
-fun encode_instruction(g: *Reading, it: *Item, count: *u32) err[build_refusal.Refusal] {
+# how many instructions it wrote into `count` and its symbolic operands into `out` where it is not nil
+fun encode_instruction(g: *Reading, it: *Item, count: *u32, out: *Encoded) err[build_refusal.Refusal] {
     vector.truncate[View](g.named, 0);
     val ex:       *relax.Expansion                         = ?g.p.heard;
     val res_read: res[err[diagnostic.Diagnostic], A.Error] = read_statement(g, build_trait.view(g.b), build.modes_of(g.b), ex);
@@ -2406,6 +2469,10 @@ fun encode_instruction(g: *Reading, it: *Item, count: *u32) err[build_refusal.Re
             k = k + 1;
         }
         i = i + 1;
+    }
+    if (out != nil) {
+        val err_kept: err[build_refusal.Refusal] = referred(g, ex, ?places, ?out.references);
+        if (sel err_kept.err) { ret err_kept; }
     }
     @count = ex.count;
     ret build_emit.expansion(g.b, ex);
@@ -2429,10 +2496,9 @@ pub fun switches(b: *Block) bool {
 # its location in `locations`: a location outside its operand's constraint is refused before anything is written, and
 # the block read again with each name its location, so a row, an alias or a sequence is chosen as the assembler chooses
 # it for that text. its numbered labels are labels of the builder no other block or function names, and a symbol a
-# location or the text names is relocated as any operand's. `uses`, when not nil, takes each instruction that names an
-# operand, up to the first data directive, whose bytes no count of instructions follows. `steps`, when not nil, takes
-# how many instructions the block wrote, each one the set decodes, or UNCOUNTED where a data directive stops the count
-pub fun encode(blk: *Block, locations: Locations, b: *build_state.Builder, uses: *vector.Vector[Use], steps: *u32) err[build_refusal.Refusal] {
+# location or the text names is relocated as any operand's. `out`, when not nil and made by `encoded_init`, takes what it
+# wrote
+pub fun encode(blk: *Block, locations: Locations, b: *build_state.Builder, out: *Encoded) err[build_refusal.Refusal] {
     val p: *Parsed = blk.parsed::*Parsed;
     if (locations.len != p.count)       { ret refused(LOCATIONS); }
     if (build.format_of(b) != p.format) { ret refused(FORMAT); }
@@ -2470,11 +2536,11 @@ pub fun encode(blk: *Block, locations: Locations, b: *build_state.Builder, uses:
         }
         if (it.st.kind == source.INSTRUCTION) {
             var count: u32 = 0;
-            err_done = encode_instruction(?g, it, ?count);
+            err_done = encode_instruction(?g, it, ?count, out);
             var n: u32 = 0;
-            for (uses != nil && whole && sel err_done.ok && n < it.names.len) {
+            for (out != nil && whole && sel err_done.ok && n < it.names.len) {
                 val used:       Use                 = Use{step: written, operand: p.names.data[(it.names.first + n)::usize].operand};
-                val res_pushed: res[usize, A.Error] = vector.push[Use](uses, used);
+                val res_pushed: res[usize, A.Error] = vector.push[Use](?out.uses, used);
                 if (sel res_pushed.err) { err_done = refused(field.MEMORY); }
                 n = n + 1;
             }
@@ -2482,9 +2548,9 @@ pub fun encode(blk: *Block, locations: Locations, b: *build_state.Builder, uses:
         }
         i = i + 1;
     }
-    if (steps != nil) {
-        @steps = written;
-        if (!whole) { @steps = UNCOUNTED; }
+    if (out != nil) {
+        out.steps = written;
+        if (!whole) { out.steps = UNCOUNTED; }
     }
     if (sel err_done.ok && build_trait.view(b) != entered) { err_done = build_emit.under(b, entered); }
     vector.dnit[Numbered](?numbered);

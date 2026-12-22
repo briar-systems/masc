@@ -12,7 +12,11 @@ in three steps (`masc.inline`):
    accesses, stack and control, which the allocator reads as it reads one
    instruction's.
 3. `encode` writes the block through the builder once every operand has its
-   location.
+   location. It answers what it wrote where the consumer asks (`Encoded`): the
+   count of its instructions, those that name an operand, and each symbolic
+   operand with its label or symbol. A consumer checking constant time makes
+   the walk's sites of the last, so a jump out of the block to a symbol the
+   text names is a tail call to the walk (`Site.leaves`).
 
 The `inline` command runs all three on one file, with each operand placed in
 a register the command line names.
