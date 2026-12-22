@@ -309,8 +309,8 @@ writes from the frame.
 
 `.file` and `.loc` state line records. A file of the table is numbered from
 0, each directly after the last, as `.file 0 "/src" "p.c"`, and `.loc 0 3 0`
-attaches line 3 of it to the next instruction. `.file "name"` with no number
-names the source file the object is of.
+attaches line 3 of it to the next instruction or data, past any alignment
+between. `.file "name"` with no number names the source file the object is of.
 
 ## Relocations
 

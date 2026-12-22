@@ -127,7 +127,8 @@ identity` before its label. An object that lists the symbols whose addresses
 are significant restates the list by `.addrsig` lines, and the constant-time
 ranges its mink note carries print as `.ct_begin` and `.ct_end` lines.
 
-Line records are restated as `.file` and `.loc` lines, and a relocation of
+Line records are restated as `.file` and `.loc` lines, a `.loc` before the
+instruction or data its row starts at, and a relocation of
 the table they make names it by its section, as `.long .debug_line`. Call
 frame records are restated as `.cfi_*` lines: `.cfi_startproc` right after
 the label of the function where its frame begins, its `.cfi_personality`,
