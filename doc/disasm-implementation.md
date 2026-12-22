@@ -109,7 +109,11 @@ densely: a module disassembled and reassembled through the neutral object
 is an equivalent one with its ids renumbered, and the byte-exact round trip
 of a file is mink's native one.
 
-a line table is written as `.file` and `.loc` lines, and call frame records
+a line table is written as `.file` and `.loc` lines, a row's `.loc` before the
+statement it starts at, instructions or data. the assembler's location passes
+over an alignment, so padding a row starts at is written as the instructions
+it holds and not as `.balign`. a warning the object hands the link is the
+`.gnu.warning` section that states it, and call frame records are written
 as the call frame directives: `.cfi_startproc` right after the label of the
 function where its frame begins, then its pointers and signal mark, each
 rule as its directive before the statement it takes effect at, and
