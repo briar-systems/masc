@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.8] - 2026-12-22
+
+### Added
+
+- SPIR-V: the operands and results that are cooperative matrices are stated as handles of the kind `spirv_kind.COOPERATIVE_MATRIX`, and the rows of `OpCooperativeMatrixLoadKHR`, `OpCooperativeMatrixStoreKHR` and `OpCooperativeMatrixMulAddKHR` state what types they take (#821).
+- SPIR-V: a row's typing states its `parts` (`masc.isa.spirv.typing.Part`), what one operand of a handle's type must be: a value, or what another operand's handle states there, as the rows of the right matrix of a multiply are the columns of the left (#821).
+
 ## [0.9.7] - 2026-12-17
 
 ### Added
