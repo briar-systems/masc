@@ -10,7 +10,10 @@ or `rv64gc`, a profile, as `rva23u64`, or a psABI level, as `x86-64-v3`.
 Execution state is kept apart from extensions as axes: the x86 code width
 and `doitm`, the RISC-V width and base, and AArch64's streaming mode, `dit`
 and `nep`. A selection never names an axis value that code switches. Code
-switches those itself, as `.code32` does.
+switches those itself, as `.code32` does. AArch64's `smstart sm` and
+`smstop sm` switch streaming mode for the statements after them, in the order
+the source is written, and `.streaming` and `.nonstreaming` state it for code
+control reaches otherwise, as a function entered in streaming mode.
 
 ## How each set spells a selection
 

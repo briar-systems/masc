@@ -29,7 +29,9 @@ A block is one statement after another:
   no row names. A data directive may declare the registers its bytes write,
   as `.byte 0x0f, 0x31 :: writes(rax, rdx)`
 - a state directive of the dialect, as x86's `.code32`, for the statements
-  after it. The block ends at the state it starts at
+  after it. The block ends at the state its directives start at
+- an instruction that names no operand and switches state, as AArch64's
+  `smstart sm`, which the statements after it are read under
 
 An operand is written `{name}` where an instruction takes a whole operand.
 Only a name the consumer declares is an operand: any other braced text is the

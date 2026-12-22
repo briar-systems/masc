@@ -90,6 +90,10 @@ it with the dialect's directive, as `.option arch, rv32i2p1_..._zbb1p0` (see
 is written after the directives that move to it, as RISC-V's `.option push`,
 `.option norvc` and `.option pop`.
 
+Neither is AArch64's streaming mode. It follows the `smstart` and `smstop`
+the text holds, and code that reads back only in the other mode, as a
+function entered in streaming mode, is written after `.streaming`.
+
 The x86 code width is not in the object, so code assembled after `.code32`
 inside an x86_64 object decodes at 64 bits, and the byte `40` of a 32-bit
 `inc eax` prints as the `{rex}` marker of the instruction after it. The
