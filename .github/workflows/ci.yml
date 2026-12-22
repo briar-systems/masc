@@ -1,50 +1,79 @@
 name: CI
 
+# one job per target cross-builds what a release ships. each host then runs the unit tests and drives the very program
+# built for it, and all hosts must write the same bytes. a pull request tests linux-x86_64 at debug. a merge queue entry
+# whose version has no tag is a release, so it tests every host at release, as the tag then does.
+
 on:
   pull_request:
   merge_group:
   workflow_dispatch:
     inputs:
-      runners:
-        description: runners to build on, as a JSON array, e.g. ["macos-15", "windows-latest"]
-        type: string
       profile:
         description: build profile
-        type: string
+        type: choice
         default: debug
+        options: [debug, release]
+      hosts:
+        description: the hosts to test
+        type: choice
+        default: all
+        options: [all, linux]
   workflow_call:
     inputs:
-      runners:
-        type: string
       profile:
         type: string
-        default: debug
+        default: release
+      hosts:
+        type: string
+        default: all
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-env:
-  PROFILE: ${{ inputs.profile || 'debug' }}
+defaults:
+  run:
+    shell: bash
 
 jobs:
-  build:
-    name: build (${{ matrix.runner }})
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: ${{ fromJSON(inputs.runners || '["ubuntu-latest"]') }}
-    defaults:
-      run:
-        shell: bash
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      profile: ${{ steps.plan.outputs.profile }}
+      hosts: ${{ steps.plan.outputs.hosts }}
     steps:
       - uses: actions/checkout@v6
-      - name: install mach
+      - id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          PROFILE: ${{ inputs.profile || 'debug' }}
+          HOSTS: ${{ inputs.hosts || 'linux' }}
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("mach.toml", "rb"))["project"]["version"])')
+          tag=$(git ls-remote --tags origin "refs/tags/v$version")
+          if [ "$EVENT" = merge_group ] && [ -z "$tag" ]; then PROFILE=release HOSTS=all; fi
+          hosts='{"target": "linux-x86_64", "runs-on": "ubuntu-latest"}'
+          if [ "$HOSTS" = all ]; then
+            hosts="$hosts"', {"target": "linux-aarch64", "runs-on": "ubuntu-24.04-arm"}'
+            hosts="$hosts"', {"target": "windows-x86_64", "runs-on": "windows-latest"}'
+            hosts="$hosts"', {"target": "windows-aarch64", "runs-on": "windows-11-arm"}'
+            hosts="$hosts"', {"target": "darwin-x86_64", "runs-on": "macos-15-intel"}'
+            hosts="$hosts"', {"target": "darwin-aarch64", "runs-on": "macos-15"}'
+          fi
+          { echo "profile=$PROFILE"; echo "hosts=[$hosts]"; } >> "$GITHUB_OUTPUT"
+
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - &install
+        name: install mach
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
@@ -59,8 +88,11 @@ jobs:
             curl -fsSL "$url/install.sh" | sh
           fi
           echo "$MACH_INSTALL_DIR" >> "$GITHUB_PATH"
-      - run: mach --version
-      - run: mach dep pull .
+      - &pull
+        name: pull the dependencies
+        run: |
+          mach --version
+          mach dep pull .
       # masc chooses only mink. every lower pin is mink's own, and gen pins what masc pins
       - name: pins agree with mink's
         shell: python3 {0}
@@ -78,18 +110,147 @@ jobs:
               if gen.get(x) != pin:
                   print(f"gen pins {x} at {gen.get(x, 'nothing')}, masc at {pin}", file=sys.stderr); fail = True
           sys.exit(1 if fail else 0)
-      - if: strategy.job-index == 0
-        run: mach fmt --check .
-      - if: strategy.job-index == 0
-        run: mach fmt --check gen
-      - run: mach build . --all -p "$PROFILE"
-      - run: mach test . -a masc -p "$PROFILE"
+      - run: mach fmt --check .
+      - run: mach fmt --check gen
+      # the generated tables are what gen writes of the sources vendored under gen/vendor
       - run: mach dep pull gen
-      - run: mach build gen --all -p "$PROFILE"
+      - run: mach build gen
+      - run: gen/out/linux-x86_64/debug/bin/gen --check
+
+  build:
+    name: build ${{ matrix.target }}
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [linux-x86_64, linux-aarch64, windows-x86_64, windows-aarch64, darwin-x86_64, darwin-aarch64]
+    env:
+      TARGET: ${{ matrix.target }}
+      PROFILE: ${{ needs.plan.outputs.profile }}
+    steps:
+      - uses: actions/checkout@v6
+      - *install
+      - *pull
+      - run: mach build . --all -t "$TARGET" -p "$PROFILE"
+      # one archive per artifact, at the paths mach's build plan reports
+      - name: package
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("mach.toml", "rb"))["project"]["version"])')
+          mkdir dist
+          mach build . --all -t "$TARGET" -p "$PROFILE" --plan |
+            awk '/^unit / { name = $3 } $1 == "out" { print name, $2 }' |
+            while read -r name path; do
+              archive="$PWD/dist/$name-$version-$TARGET"
+              case "$TARGET" in
+                windows-*) (cd "$(dirname "$path")" && zip -q "$archive.zip" "$(basename "$path")") ;;
+                *)         tar -czf "$archive.tar.gz" -C "$(dirname "$path")" "$(basename "$path")" ;;
+              esac
+            done
+          ls -l dist
+          tar -czf objects.tar.gz -C "out/$TARGET/$PROFILE/obj" .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: products-${{ matrix.target }}
+          path: dist/*
+          compression-level: 0
+          if-no-files-found: error
+      # what the program was linked from
+      - uses: actions/upload-artifact@v7
+        with:
+          name: objects-${{ matrix.target }}
+          path: objects.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+
+  host:
+    name: host ${{ matrix.host.target }}
+    needs: [plan, build]
+    runs-on: ${{ matrix.host.runs-on }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        host: ${{ fromJSON(needs.plan.outputs.hosts) }}
+    env:
+      HOST: ${{ matrix.host.target }}
+      PROFILE: ${{ needs.plan.outputs.profile }}
+    steps:
+      - uses: actions/checkout@v6
+      - *install
+      - *pull
+      - run: mach test . -a masc -p "$PROFILE"
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: "{products,objects}-*"
+          path: built
+      - name: unpack the products
+        run: |
+          for d in built/products-*; do
+            t=${d#built/products-}
+            for a in "$d"/*; do
+              name=$(basename "$a")
+              into="products/$t/${name%%-[0-9]*}"
+              mkdir -p "$into"
+              case "$a" in *.zip) unzip -q "$a" -d "$into" ;; *) tar -xzf "$a" -C "$into" ;; esac
+            done
+            mkdir -p "objects/$t"
+            tar -xzf "built/objects-$t/objects.tar.gz" -C "objects/$t"
+          done
+      # the program disassembles one in 16 of the objects each target was linked from. an ELF object's source
+      # assembles again, which not all of COFF's or Mach-O's does yet (#817)
+      - name: drive the built program
+        run: |
+          set -o pipefail
+          exe=; [ "$RUNNER_OS" != Windows ] || exe=.exe
+          masc="$PWD/products/$HOST/masc/masc$exe"
+          digest() { shasum -a 256 < "$1" | cut -d ' ' -f 1; }
+          "$masc" --version
+          mkdir made
+          drive() { # <target>
+            local n=0 f src="made/$1.s" obj="made/$1.o" said="made/$1.said"
+            for f in $(find "objects/$1" -name '*.o' | LC_ALL=C sort | awk 'NR % 16 == 1'); do
+              n=$((n + 1))
+              if "$masc" disassemble "$f" -t "$1" > "$src" 2> "$said"; then
+                echo "$(digest "$src") $f"
+              else
+                echo "refused $f"
+                case "$1" in linux-*) cat "$said" >&2; return 1 ;; esac
+              fi
+              case "$1" in linux-*) ;; *) continue ;; esac
+              "$masc" assemble -q "$src" -t "$1" -o "$obj" >&2 || return 1
+              echo "$(digest "$obj") $f again"
+            done
+            [ "$n" -gt 0 ]
+          }
+          pids=
+          for t in $(ls objects); do drive "$t" > "made/$t.digests" & pids="$pids $!"; done
+          for p in $pids; do wait "$p"; done
+          cat made/*.digests | tee "$HOST.digests"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: digests-${{ matrix.host.target }}
+          path: ${{ matrix.host.target }}.digests
+          if-no-files-found: error
 
   gate:
     if: always()
-    needs: [build]
+    needs: [plan, check, build, host]
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - run: exit ${{ (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) && 1 || 0 }}
+      - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped')
+        run: exit 1
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: digests-*
+          merge-multiple: true
+          path: digests
+      - name: every host wrote the same bytes
+        run: |
+          code=0
+          for f in digests/*; do
+            diff digests/linux-x86_64.digests "$f" || { echo "::error::$(basename "$f" .digests) writes other bytes than linux-x86_64"; code=1; }
+          done
+          exit $code
