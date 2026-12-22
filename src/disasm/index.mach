@@ -10,6 +10,7 @@ use masc.disasm.decode.decode_step;
 use masc.disasm.decode.local_label_at;
 use masc.disasm.decode.span_at;
 use masc.disasm.decode.target_of;
+use masc.disasm.decode.unaligned;
 use masc.disasm.defaults.fold_defaults;
 use masc.disasm.defaults.privately;
 use masc.disasm.defaults.restate_literals;
@@ -83,6 +84,9 @@ pub fun index(d: *Disasm) err[fail.Fail] {
     }
     sort.sort_by[Bound](d.bound.data, d.bound.len, by_kind);
     val sections: u32 = table.count[mink_object.Section](?d.o.sections)::u32;
+    # the places references to section symbols name, which may lie inside an instruction
+    var named: vector.Vector[Label] = vector.init[Label](d.a);
+    fin { vector.dnit[Label](?named); }
     i = 0;
     for (i < table.count[mink_object.Reloc](?d.o.relocs)::u32) {
         val r: *mink_object.Reloc = table.at[mink_object.Reloc](?d.o.relocs, table.nth[mink_object.Reloc](i::usize));
@@ -92,8 +96,8 @@ pub fun index(d: *Disasm) err[fail.Fail] {
             val sym: *mink_object.Symbol = symbol_of(d, r.target.symbol.index);
             if (sel sym.def.placed) {
                 val sec: u32 = sym.def.placed.section.index;
-                if (sec >= sections)                                                                                                                                { ret whole(PAST); }
-                if (is_kind(sym.kind, symbol.SECTION) && !held(vector.push[Label](?d.anchors, Label{section: sec, offset: anchored(d, sec, r.addend), handle: 0}))) { ret whole(MEMORY); }
+                if (sec >= sections)                                                                                                                            { ret whole(PAST); }
+                if (is_kind(sym.kind, symbol.SECTION) && !held(vector.push[Label](?named, Label{section: sec, offset: anchored(d, sec, r.addend), handle: 0}))) { ret whole(MEMORY); }
             }
         }
         # the section a difference subtracts is named by the anchor at its start
@@ -152,7 +156,9 @@ pub fun index(d: *Disasm) err[fail.Fail] {
     val err_rows: err[fail.Fail] = marked_rows(d);
     if (sel err_rows.err) { ret err_rows; }
     sort.sort_by[Label](d.labels.data, d.labels.len, by_place);
-    val err_targets: err[fail.Fail] = branch_targets(d);
+    sort.sort_by[Label](d.anchors.data, d.anchors.len, by_place);
+    sort.sort_by[Label](named.data, named.len, by_place);
+    val err_targets: err[fail.Fail] = targets(d, ?named);
     if (sel err_targets.err) { ret err_targets; }
     # the anchors kept once per place, each numbered by the lowest number no name of the object spells with the stem
     sort.sort_by[Label](d.anchors.data, d.anchors.len, by_place);
@@ -352,14 +358,9 @@ fun marked_rows(d: *Disasm) err[fail.Fail] {
     ret err[fail.Fail].ok{};
 }
 
-fun by_start(x: *Decoded, y: *Decoded) i64 {
-    if (x.at < y.at) { ret -1; }
-    if (x.at > y.at) { ret 1; }
-    ret 0;
-}
-
-# whether `to` lies strictly inside one of the instructions `spans` holds, in start order
-fun splits(spans: *vector.Vector[Decoded], to: u64) bool {
+# the place at or before `to` a label may stand at: the start of the stretch of `spans`, in place order, `to` lies strictly
+# inside, else `to`
+fun start_of(spans: *vector.Vector[Decoded], to: u64) u64 {
     var lo: usize = 0;
     var hi: usize = spans.len;
     for (lo < hi) {
@@ -367,9 +368,10 @@ fun splits(spans: *vector.Vector[Decoded], to: u64) bool {
         if (spans.data[mid].at <= to) { lo = mid + 1; }
         or                            { hi = mid; }
     }
-    if (lo == 0) { ret false; }
+    if (lo == 0) { ret to; }
     val before: *Decoded = ?spans.data[lo - 1];
-    ret to > before.at && to < before.at + before.len;
+    if (to < before.at + before.len) { ret before.at; }
+    ret to;
 }
 
 # the length of the sequence a relocation at `at` of section `section` covers, its instructions decoded up to `limit`, 0
@@ -400,81 +402,135 @@ fun sequence_len(d: *Disasm, section: u32, data: *u8, len: usize, at: u64, limit
     ret to - at;
 }
 
+# where the reading of the code for its targets stands, moving through the sections in order
+# ---
+# mark:    the next mapping symbol
+# label:   the next label of a named symbol
+# anchor:  the next anchor of the ones made before the reading
+# anchors: how many those are
+# spans:   the stretches read of the section, in place order
+# targets: the places its relative operands name
+rec Reading {
+    mark:    usize;
+    label:   usize;
+    anchor:  usize;
+    anchors: usize;
+    spans:   vector.Vector[Decoded];
+    targets: vector.Vector[u64];
+}
+
 # an anchor at the target of every relative operand of an instruction the code of a section holds whose value the
-# assembler resolved, with no relocation left: one inside its section that splits no instruction decoded there, read
-# under the object's selection as its mapping symbols or else its flags mark code. a target outside its section, or one
-# that splits an instruction, has no label to name it, and its instruction keeps its number
-fun branch_targets(d: *Disasm) err[fail.Fail] {
-    var spans:    vector.Vector[Decoded] = vector.init[Decoded](d.a);
-    var targets:  vector.Vector[u64]     = vector.init[u64](d.a);
-    var err_done: err[fail.Fail]         = err[fail.Fail].ok{};
-    var m:        usize                  = 0;
-    var i:        u32                    = 0;
-    for (i < table.count[mink_object.Section](?d.o.sections)::u32 && sel err_done.ok) {
-        val sec:  *mink_object.Section = section_of(d, i);
-        val size: u64                  = size_of(d, i);
-        var code: bool                 = (sec.flags & mink_section.EXEC) != 0;
-        vector.truncate[Decoded](?spans, 0);
-        vector.truncate[u64](?targets, 0);
+# assembler resolved, with no relocation left, and at each place `named` holds in place order, which a reference to a
+# section symbol names. a label stands only where a statement starts, so a target inside one gets none and its
+# instruction keeps its number, and a place inside one is anchored at its start, which `aim` names it past
+fun targets(d: *Disasm, named: *vector.Vector[Label]) err[fail.Fail] {
+    var rd: Reading = Reading{anchors: d.anchors.len, spans: vector.init[Decoded](d.a), targets: vector.init[u64](d.a)};
+    fin {
+        vector.dnit[Decoded](?rd.spans);
+        vector.dnit[u64](?rd.targets);
         d.v = d.scopes.data[0].v;
-        if (sel sec.contents.held) {
-            val bytes: store.Bytes = contents(d, i);
-            var at:    u64         = 0;
-            for (at < size && sel err_done.ok) {
-                for (m < d.marks.len && d.marks.data[m].section == i && d.marks.data[m].offset <= at) {
-                    code = d.marks.data[m].code;
-                    if (code) { d.v = d.scopes.data[d.bases.data[d.marks.data[m].basis].first].v; }
-                    m = m + 1;
-                }
-                var next: u64 = size;
-                if (m < d.marks.len && d.marks.data[m].section == i) { next = d.marks.data[m].offset; }
-                if (!code) {
-                    at = next;
-                    cnt;
-                }
-                if (!decode_step(d, 0, bytes.data, bytes.len, at, next)) {
-                    var unit: u64 = d.s.parcel(d.v, bytes.data, bytes.len, at::usize)::u64;
-                    if (unit == 0 || at + unit > next) { unit = next - at; }
-                    at = at + unit;
-                    cnt;
-                }
-                val st:   *Step = ?d.steps[0];
-                val step: u64   = st.len::u64;
-                # a sequence a relocation covers, as a call pair, is one statement, which a label inside would split
-                var whole_: u64 = sequence_len(d, i, bytes.data, bytes.len, at, next);
-                if (whole_ < step)                                                     { whole_ = step; }
-                if (!held(vector.push[Decoded](?spans, Decoded{at: at, len: whole_}))) { err_done = whole(MEMORY); }
-                var k: u32 = 0;
-                for (k < st.ins.count) {
-                    val desc: *operand.Operand = ?st.ins.row.operands.at[k];
-                    if (sel desc.shape.relative) {
-                        if (sel st.values.data[k].relative) {
-                            val opt_target_of: opt[u64] = target_of(at, st.len, desc, st.values.data[k].relative);
-                            if (sel opt_target_of.some) {
-                                if (opt_target_of.some <= size && !held(vector.push[u64](?targets, opt_target_of.some))) { err_done = whole(MEMORY); }
-                            }
-                        }
-                    }
-                    k = k + 1;
-                }
-                at = at + whole_;
-            }
-        }
-        for (m < d.marks.len && d.marks.data[m].section == i) {
-            m = m + 1;
-        }
-        sort.sort_by[Decoded](spans.data, spans.len, by_start);
+    }
+
+    var n: usize = 0;
+    var i: u32   = 0;
+    for (i < table.count[mink_object.Section](?d.o.sections)::u32) {
+        val err_read: err[fail.Fail] = code_read(d, i, ?rd);
+        if (sel err_read.err) { ret err_read; }
+
         var t: usize = 0;
-        for (t < targets.len && sel err_done.ok) {
-            val to:        u64      = targets.data[t];
+        for (t < rd.targets.len) {
+            val to:        u64      = rd.targets.data[t];
             val opt_named: opt[u32] = local_label_at(d, i, to);
-            if (!splits(?spans, to) && sel opt_named.none && !held(vector.push[Label](?d.anchors, Label{section: i, offset: to, handle: 0}))) { err_done = whole(MEMORY); }
+            if (start_of(?rd.spans, to) == to && sel opt_named.none && !held(vector.push[Label](?d.anchors, Label{section: i, offset: to, handle: 0}))) { ret whole(MEMORY); }
             t = t + 1;
+        }
+        for (n < named.len && named.data[n].section == i) {
+            if (!held(vector.push[Label](?d.anchors, Label{section: i, offset: start_of(?rd.spans, named.data[n].offset), handle: 0}))) { ret whole(MEMORY); }
+            n = n + 1;
         }
         i = i + 1;
     }
-    vector.dnit[Decoded](?spans);
-    vector.dnit[u64](?targets);
+    ret err[fail.Fail].ok{};
+}
+
+# the first place of the first `count` of `places` past `at` in section `section`, `none` when it has none before it.
+# `next` moves to it
+fun place_past(places: *vector.Vector[Label], count: usize, next: *usize, section: u32, at: u64, none: u64) u64 {
+    for (@next < count && (places.data[@next].section < section || (places.data[@next].section == section && places.data[@next].offset <= at))) {
+        @next = @next + 1;
+    }
+    if (@next < count && places.data[@next].section == section && places.data[@next].offset < none) { ret places.data[@next].offset; }
+    ret none;
+}
+
+# the code of section `i` read into the stretches and targets of `rd`, under the object's selection as its mapping
+# symbols or else its flags mark code. it is read as the text writes it, from every label the object states and from the
+# next place an instruction may start past an encoding cut short
+fun code_read(d: *Disasm, i: u32, rd: *Reading) err[fail.Fail] {
+    val sec:  *mink_object.Section = section_of(d, i);
+    val size: u64                  = size_of(d, i);
+    var code: bool                 = (sec.flags & mink_section.EXEC) != 0;
+    vector.truncate[Decoded](?rd.spans, 0);
+    vector.truncate[u64](?rd.targets, 0);
     d.v = d.scopes.data[0].v;
-    ret err_done;
+
+    if (sel sec.contents.held) {
+        val bytes: store.Bytes = contents(d, i);
+        var at:    u64         = 0;
+        for (at < size) {
+            for (rd.mark < d.marks.len && d.marks.data[rd.mark].section == i && d.marks.data[rd.mark].offset <= at) {
+                code = d.marks.data[rd.mark].code;
+                if (code) { d.v = d.scopes.data[d.bases.data[d.marks.data[rd.mark].basis].first].v; }
+                rd.mark = rd.mark + 1;
+            }
+            var next: u64 = size;
+            if (rd.mark < d.marks.len && d.marks.data[rd.mark].section == i) { next = d.marks.data[rd.mark].offset; }
+            if (!code) {
+                at = next;
+                cnt;
+            }
+            next = place_past(?d.labels, d.labels.len, ?rd.label, i, at, next);
+            next = place_past(?d.anchors, rd.anchors, ?rd.anchor, i, at, next);
+
+            # code left off the unit resumes at the next place an instruction may start, and undecodable code past its parcel
+            val skew: u64 = unaligned(d, at);
+            if (skew > 0 || !decode_step(d, 0, bytes.data, bytes.len, at, next)) {
+                var unit: u64 = skew;
+                if (unit == 0)                     { unit = d.s.parcel(d.v, bytes.data, bytes.len, at::usize)::u64; }
+                if (unit == 0 || at + unit > next) { unit = next - at; }
+                if (!spanned(rd, at, unit))        { ret whole(MEMORY); }
+                at = at + unit;
+                cnt;
+            }
+
+            # a sequence a relocation covers, as a call pair, is one statement, which a label inside would split
+            val st:     *Step = ?d.steps[0];
+            var whole_: u64   = sequence_len(d, i, bytes.data, bytes.len, at, next);
+            if (whole_ < st.len::u64)     { whole_ = st.len::u64; }
+            if (!spanned(rd, at, whole_)) { ret whole(MEMORY); }
+            var k: u32 = 0;
+            for (k < st.ins.count) {
+                val desc: *operand.Operand = ?st.ins.row.operands.at[k];
+                if (sel desc.shape.relative) {
+                    if (sel st.values.data[k].relative) {
+                        val opt_target_of: opt[u64] = target_of(at, st.len, desc, st.values.data[k].relative);
+                        if (sel opt_target_of.some) {
+                            if (opt_target_of.some <= size && !held(vector.push[u64](?rd.targets, opt_target_of.some))) { ret whole(MEMORY); }
+                        }
+                    }
+                }
+                k = k + 1;
+            }
+            at = at + whole_;
+        }
+    }
+    for (rd.mark < d.marks.len && d.marks.data[rd.mark].section == i) {
+        rd.mark = rd.mark + 1;
+    }
+    ret err[fail.Fail].ok{};
+}
+
+# the `len` bytes at `at` added to the stretches of `rd`, false when they could not grow
+fun spanned(rd: *Reading, at: u64, len: u64) bool {
+    ret held(vector.push[Decoded](?rd.spans, Decoded{at: at, len: len}));
 }

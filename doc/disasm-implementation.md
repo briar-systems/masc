@@ -25,7 +25,14 @@ which every statement that reads back adds what it defines, so the
 statements after it read as the assembler read them. a relocation
 against a section symbol, or against a symbol with no name, names a label
 the disassembler states at its place, spelled by the dialect's temporary stem,
-which the format keeps out of its symbol table, as mach-o's `Ltmp`.
+which the format keeps out of its symbol table, as mach-o's `Ltmp`. a label
+stands only where a statement starts, so the code is read once before it is
+written for where its instructions start. a place inside one, as the addend
+of a jump table's place-relative entry often makes, is named by the label at
+the instruction's start and an addend, and a branch to one keeps its number.
+code a label or a relocation cuts off the unit the set's instructions keep, as
+a label in the middle of an aarch64 word, prints as data up to the next place
+an instruction may start.
 
 a mapping symbol, as elf's `$x` and `$d` where mink's pair of the dialect's
 format and the object's architecture states them (`mink.format.pair.Mapping`), is a fact of its section and

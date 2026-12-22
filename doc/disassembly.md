@@ -31,7 +31,9 @@ patches, by the format's name of its kind:
 ```
 
 A place a relocation names that has no symbol of its own, as a section
-symbol, gets a label of the dialect's temporary stem, `.Ltmp0` and on.
+symbol, gets a label of the dialect's temporary stem, `.Ltmp0` and on. A
+place inside an instruction is named by the label at the instruction's start
+and an addend, as `.Ltmp0+4`.
 
 ### The round trip
 
