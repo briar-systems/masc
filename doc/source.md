@@ -263,6 +263,8 @@ records, which the format writes, as ELF's `.eh_frame`: `.cfi_startproc`,
 `.cfi_undefined`, `.cfi_same_value`, `.cfi_remember_state`,
 `.cfi_restore_state`, `.cfi_return_column`, `.cfi_signal_frame`,
 `.cfi_escape`, `.cfi_personality`, `.cfi_lsda` and `.cfi_sections`.
+`.cfi_negate_ra_state` flips whether the return address is signed, which only
+AArch64's frames state, and any other architecture refuses it.
 
 ```
 framed:
