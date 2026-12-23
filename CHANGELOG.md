@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.2] - 2026-12-23
+
+### Changed
+
+- The released programs are built with mach 8.24.0. The source is that of 0.10.1.
+
 ## [0.10.1] - 2026-12-22
 
 ### Fixed
