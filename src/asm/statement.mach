@@ -1,0 +1,312 @@
+# the statements the listing and the disassembler both write
+#
+# each writer takes plain facts, which the builder's record gathers for the
+# listing and the object model for the disassembler, so a format rule of the
+# text is stated once. the words are the dialect's and `masc.asm.core`'s, and
+# the mach-o and coff section headers are that module's too.
+
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_len;
+use std.types.string.str_view;
+use std.types.view.View;
+
+use A: std.allocator;
+use std.collections.vector;
+
+use masc.asm.core;
+use masc.core.source;
+use masc.emit.line;
+use spell: masc.syntax.name;
+use mink.model.merged;
+
+# the text being written
+# ---
+# out:  the bytes written so far
+# full: whether it failed to grow or to take a statement, which its owner refuses once it is done
+pub rec Sink {
+    out:  *vector.Vector[u8];
+    full: bool;
+}
+
+# the facts of a `.section` line of the elf grammar
+# ---
+# name:      the section's name
+# flags:     its flag letters, those of its order and group apart
+# link:      the symbol naming the section it is ordered after, none for one in no order
+# group:     the signature of its comdat group, none for one in no group
+# type_mark: the byte the dialect marks a type with
+# type:      the section's type
+# entsize:   the size of its entries, 0 for none
+# unique:    the dialect's word that opens a section apart from another of its name, none for one that needs none
+# number:    the number that tells it apart, read with `unique`
+pub rec Elf {
+    name:      View;
+    flags:     View;
+    link:      opt[View];
+    group:     opt[View];
+    type_mark: u8;
+    type:      str;
+    entsize:   u64;
+    unique:    opt[str];
+    number:    u64;
+}
+
+# `n` bytes at `p` appended
+pub fun put_bytes(s: *Sink, p: *u8, n: usize) {
+    val res_reserved: res[usize, A.Error] = vector.reserve[u8](s.out, n);
+    if (sel res_reserved.err) {
+        s.full = true;
+        ret;
+    }
+    var i: usize = 0;
+    for (i < n) {
+        s.out.data[s.out.len] = p[i];
+        vector.commit[u8](s.out, 1);
+        i = i + 1;
+    }
+}
+
+# `text` appended
+pub fun put(s: *Sink, text: str) {
+    put_bytes(s, text, str_len(text));
+}
+
+# the view `v` appended
+pub fun put_view(s: *Sink, v: View) {
+    put_bytes(s, v.data, v.len);
+}
+
+# the byte `c` appended
+pub fun put_char(s: *Sink, c: u8) {
+    put_bytes(s, ?c, 1);
+}
+
+# `value` appended in decimal
+pub fun put_unsigned(s: *Sink, value: u64) {
+    var digits: [20]u8;
+    var n:      u64 = value;
+    var at:     u32 = 20;
+    for {
+        at         = at - 1;
+        digits[at] = '0' + (n % 10)::u8;
+        n          = n / 10;
+        if (n == 0) { brk; }
+    }
+    put_bytes(s, ?digits[at], (20 - at)::usize);
+}
+
+# `value` appended in decimal, signed
+pub fun put_signed(s: *Sink, value: i64) {
+    if (value < 0) {
+        put_char(s, '-');
+        put_unsigned(s, ~(value:~u64) + 1);
+        ret;
+    }
+    put_unsigned(s, value:~u64);
+}
+
+# the low hex digit of `n`
+fun digit(n: u64) u8 {
+    ret "0123456789abcdef"[(n & 15)::usize];
+}
+
+# the byte `b` appended as `0x` and two hex digits
+pub fun put_hex(s: *Sink, b: u8) {
+    put(s, "0x");
+    put_char(s, digit((b >> 4)::u64));
+    put_char(s, digit(b::u64));
+}
+
+# `value` appended in sixteen lowercase hex digits
+fun put_hex16(s: *Sink, value: u64) {
+    var k: u32 = 16;
+    for (k > 0) {
+        k = k - 1;
+        put_char(s, digit(value >> (4 * k)::u64));
+    }
+}
+
+# `v` appended in quotes as the assembler's strings read it back (`masc.emit.line.put_string`)
+pub fun put_string(s: *Sink, v: View) {
+    if (!line.put_string(s.out, v)) { s.full = true; }
+}
+
+# symbol name `name` appended bare or in quotes, as `masc.syntax.name` spells it. the caller refuses a name with no
+# spelling first, so one that reaches here fails the text
+pub fun put_symbol(s: *Sink, name: View) {
+    if (spell.plain(name)) {
+        put_view(s, name);
+        ret;
+    }
+    if (!spell.spellable(name)) {
+        s.full = true;
+        ret;
+    }
+    put_char(s, '"');
+    var i: usize = 0;
+    for (i < name.len) {
+        if (spell.escaped(name.data[i])) { put_char(s, '\\'); }
+        put_char(s, name.data[i]);
+        i = i + 1;
+    }
+    put_char(s, '"');
+}
+
+# whether `name` is written unquoted where a section or group is named
+fun bare(name: View) bool {
+    var i: usize = 0;
+    for (i < name.len) {
+        if (!spell.continues(name.data[i])) { ret false; }
+        i = i + 1;
+    }
+    ret name.len != 0;
+}
+
+# the section or group name `name` appended, bare or as a string
+pub fun put_section_name(s: *Sink, name: View) {
+    if (bare(name)) { put_view(s, name); }
+    or              { put_string(s, name); }
+}
+
+# the statement of the one word `word`
+pub fun word(s: *Sink, word: str) {
+    put_char(s, '\t');
+    put(s, word);
+    put_char(s, '\n');
+}
+
+# the directive `name` opened on the symbol `symbol`, for the caller to end
+pub fun symbol_directive(s: *Sink, name: str, symbol: View) {
+    put_char(s, '\t');
+    put(s, name);
+    put_char(s, ' ');
+    put_symbol(s, symbol);
+}
+
+# directive `d` of the dialect opened as a statement, its name and its word
+pub fun directive_head(s: *Sink, d: *source.Directive) {
+    put_char(s, '\t');
+    val err_spelled: err[A.Error] = source.spell(d, s.out);
+    if (sel err_spelled.err) { s.full = true; }
+}
+
+# directive `d` of the dialect written as a whole statement
+pub fun directive_line(s: *Sink, d: *source.Directive) {
+    directive_head(s, d);
+    put_char(s, '\n');
+}
+
+# the restatement `d` opened up to where the selection it states is written, after a comma when it has a word
+pub fun restatement(s: *Sink, d: *source.Directive) {
+    directive_head(s, d);
+    if (d.operands.word != nil && d.operands.word[0] != 0) { put(s, ", "); }
+    or                                                     { put(s, " "); }
+}
+
+# the `.type` of `symbol`, the type spelled `spelling` after the dialect's mark
+pub fun symbol_type(s: *Sink, symbol: View, mark: u8, spelling: str) {
+    symbol_directive(s, ".type", symbol);
+    put(s, ", ");
+    put_char(s, mark);
+    put(s, spelling);
+    put_char(s, '\n');
+}
+
+# the coff definition that types `symbol` of storage class `class` a function
+pub fun function_definition(s: *Sink, symbol: View, class: u64) {
+    symbol_directive(s, ".def", symbol);
+    put(s, "\n\t.scl ");
+    put_unsigned(s, class);
+    put(s, "\n\t.type ");
+    put_unsigned(s, core.COFF_FUNCTION);
+    put(s, "\n\t.endef\n");
+}
+
+# the `.comm` of `symbol`, of `size` bytes, its alignment as the dialect's operand states it
+pub fun common(s: *Sink, symbol: View, size: u64, align: u64) {
+    symbol_directive(s, ".comm", symbol);
+    put(s, ", ");
+    put_unsigned(s, size);
+    put(s, ", ");
+    put_unsigned(s, align);
+    put_char(s, '\n');
+}
+
+# the `.section` line of the elf grammar stating `e`
+pub fun elf_section(s: *Sink, e: *Elf) {
+    put(s, "\t.section ");
+    put_section_name(s, e.name);
+    put(s, ", \"");
+    put_view(s, e.flags);
+    if (sel e.link.some)  { put_char(s, core.ORDER_LETTER); }
+    if (sel e.group.some) { put_char(s, core.GROUP_LETTER); }
+    put(s, "\", ");
+    put_char(s, e.type_mark);
+    put(s, e.type);
+
+    if (e.entsize != 0) {
+        put(s, ", ");
+        put_unsigned(s, e.entsize);
+    }
+    if (sel e.link.some) {
+        put(s, ", ");
+        put_symbol(s, e.link.some);
+    }
+    if (sel e.group.some) {
+        put(s, ", ");
+        put_section_name(s, e.group.some);
+        put(s, ", ");
+        put(s, core.COMDAT);
+    }
+    if (sel e.unique.some) {
+        put(s, ", ");
+        put(s, e.unique.some);
+        put(s, ", ");
+        put_unsigned(s, e.number);
+    }
+    put_char(s, '\n');
+}
+
+# the `.copy name, identity` a copy signed `signature` is stated by
+# ---
+# ret: whether the signature is a copy's, stating a name and an identity
+pub fun copy(s: *Sink, signature: View) bool {
+    val opt_name: opt[View] = merged.name_of(signature);
+    if (sel opt_name.none) { ret false; }
+    val opt_identity: opt[u64] = merged.identity_of(signature, opt_name.some);
+    if (sel opt_identity.none) { ret false; }
+    put(s, "\t.copy ");
+    put_symbol(s, opt_name.some);
+    put(s, ", 0x");
+    put_hex16(s, opt_identity.some);
+    put_char(s, '\n');
+    ret true;
+}
+
+# the section the dialect states bridges in, `name`, entered
+pub fun bridge_section(s: *Sink, name: str) {
+    put(s, "\t.section ");
+    put_section_name(s, str_view(name));
+    put_char(s, '\n');
+}
+
+# one bridge: the index of the symbol it serves, that of its thunk, and the type word `code` of its role in the
+# dialect's four-byte data directive `datum`
+pub fun bridge(s: *Sink, served: View, thunk: View, datum: str, code: u32) {
+    symbol_directive(s, core.SYMBOL_INDEX, served);
+    put_char(s, '\n');
+    symbol_directive(s, core.SYMBOL_INDEX, thunk);
+    put_char(s, '\n');
+    put_char(s, '\t');
+    put(s, datum);
+    put_char(s, ' ');
+    put_unsigned(s, code::u64);
+    put_char(s, '\n');
+}

@@ -7,6 +7,105 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-22
+
+masc 0.10.0 comes out of a review of the whole assembler library and its program. It fixes assembly that was encoded wrongly or refused, disassembly that did not read back, and gaps in the constant-time walk, and it moves to std 11 and mink 0.11.0. The library's API changes in the places listed first. Some source that used to assemble, and some code the walk used to pass, is now refused. `mach` stays `^8`.
+
+### Breaking
+
+- masc requires std `^11.0.0` and mink `^0.11.0`, with yaml `^0.2.0`, deflate `^0.2.0`, zstd `^0.2.0` and crypto `^0.31.0`.
+- The `masc.emit` instruction constructors are removed: `start`, `register`, `immediate`, `relative`, `symbol`, `memory`, `enumerant`, `condition`, `list`, `id`, `literal`, `formed`, `absent` and `SURPLUS`. Fill `Instruction{step: relax.Emitted{row, marker: operand.NO_FIXUP, ...}, given}` and `step.values[k]`, and pass it to `put` or `sequence`, which check it.
+- The builder's write phase is removed. `build.state.Writer` is `{name, context, record}` with `record` required, so drop `write: nil`. `Snapshot` is `{labels, names}`, and `Builder.taken` and `refusal.SEALED` are gone.
+- The float literal family moved from `masc.asm.model` to the new `masc.syntax.float` with the same names: `FloatForm`, `Float`, `float_literal`, `float_bits`, `Specials`, `IEEE`, `ONE_NAN`, `FINITE`, `Encoding`, `ieee_encoding`, `extended`, `encoded_bits`, `Read` and `as_ieee`. Add `use float: masc.syntax.float;` and write `float.X` for `model.X`.
+- `masc.inline.encode` takes `out: *Encoded` in place of `uses` and `steps`. Make it with `encoded_init(a)` and release it with `encoded_dnit`. It also holds every symbolic operand the block wrote (`Encoded.references`), which a consumer needs to give the constant-time walk its sites.
+- `core.field.Field.data` is removed. A row now holds the record its field kinds read (`Fields.data`, passed as `Encoder.data` and `Decoder.data`), `Kind.check` takes the row's record, and `operand.Shape.memory` is a `*Memory`.
+- A selection keeps what was named apart from its members: `core.extension.Selection` is `{catalog, named, members, stated}` and `Request` gains `members`. Only a `Selection` literal you build yourself changes. `extension.reopen(a, s)` starts a request from a selection.
+- `codec.narrow.lifts` and `lifted` return a `res` that carries a refused allocation. Test `sel r.err` and read the answer from `r.ok`.
+- `inline.Immediate` has a new field `value`. Set it to a constant you know, so that an instruction which cannot take every value of the constraint's width can still be chosen.
+- `build.refusal.NO_INSTRUCTION` is now `NOTHING_FOLLOWS`.
+- `format.dialect.Sections` gains `plain`, `format.dialect.Apart.leader` is a `*Leading{rule, alone}`, `asm.core.conventional` takes the dialect's sections and `asm.core.kind_directive` no longer takes a disposition.
+- `disasm.model.MARK_SPELLING` is removed, since a code mark's selection is read at any length.
+- `walk.memory.everywhere_typed`, `disasm.data.data_run` and `disasm.data.realign` lose the parameters that nothing read or that every caller gave the same value.
+- AArch64 no longer declares a `*row.Row` constant for each row. Name a row as in the other instruction sets, by `?gen_row.ROWS[gen_row_index.X]` or `row.at`.
+- Functions nothing called are removed: `build.frame.framed` (use `frame_count`), `core.constraint.touched` and `kills` (use `touched_writes` and `footprint.kills_of`), `core.ct.within`, `core.extension.implied`, `core.footprint.within`, `core.row.marked`, `core.state.same`, `core.stream.reserved`, `core.layout.slices` and `slice_of`, `cli.layout.verb_word`, `isa.riscv.csr.state`, `isa.wasm.valtype.is_funcref` and `syntax.alias.excludes`.
+
+### Added
+
+- `.cfi_negate_ra_state` is read, listed and disassembled, with `emit.cfi.negate_ra_state` and `refusal.NO_SIGNING`.
+- ELF indirect functions (`.type name, @gnu_indirect_function`) and SFrame sections, and `.section` takes a type by number.
+- AArch64 `smstart` and `smstop` switch the streaming mode for the statements after them, and `.streaming` and `.nonstreaming` state it where control arrives another way.
+- `masc.inline.admits(b, k, at)` answers whether a block takes the address `at` for memory operand `k`.
+- `disasm.WARNED` and `disasm.UNSIGNED`, and `disasm.unwritten_directive`. `masc disassemble` notes each link directive its text leaves out.
+- The x86 instruction pointer has its DWARF number, so `.cfi_undefined rip` can be stated.
+- `build.refusal.Refusal.at` gives the place in the object that the layout refused, and a relocation the format cannot map states its section and offset.
+- `masc.core.row.CODE_SIZED` marks the x86 rows whose unsized memory operand takes the code width.
+
+### Changed
+
+- A bare `pushf` or `popf` is refused in 64-bit code, where it read as the 16-bit form. Write `pushfq` or `popfq`, or `pushfw` or `popfw` for the 16-bit form.
+- `.comm` and `.lcomm` alignment is read in the format's own unit. On Mach-O and PE the third operand is a power of two, so write `4` for a 16 byte boundary where you wrote `16`. ELF still reads bytes.
+- An assembled COFF section under no selection, such as `.text`, `.data` or `.CRT$XCU`, is a plain section that a link always keeps. A listing or disassembly states a droppable one as `one_only`.
+- A COFF section's flag letters win over the flags of its kind, so `.section .CRT$XCU,"dr"` is read-only where it was written writable.
+- An x86 register name is a register in every operand position. It is no longer read as a symbol where the selection does not admit the register.
+- Removing an extension, as with `+sve2p2+sme+nosme`, keeps the extensions you named that a combination also implied.
+- A line location attaches to the next instruction or data of its section, where it waited for the next instruction.
+- Assembly now refuses: a wasm import after a definition, text after a wasm table's inline element segment, and re-entering a COMDAT section under another selection rule.
+- SPIR-V extended instructions require the version and extensions the grammar states, not only the capabilities.
+- AArch64 store-exclusives, RISC-V `sc` and writes under a predicate or mask are described as writes that may not happen.
+- The constant-time walk refuses code it used to pass: a secret register bit offset on x86 `bt`, `bts`, `btr` and `btc` with a memory operand, a secret in a register a system call or hypercall reads, a jump out of the function or code running off its end with no call model while anything is secret, and a RISC-V vector store sized by a `vl` set before a call. A store that may write nothing no longer makes the memory under it public.
+- `masc disassemble` refuses a relocatable wasm object, saying that the text format has no syntax for its symbols and relocations.
+- Disassembly is faster: a 46,000 line x86-64 object takes 44% fewer instructions and an 8,900 line AArch64 one 64% fewer. Listing and disassembling an object with many sections no longer grows with the square of their number.
+- x86 row tables are smaller.
+
+### Fixed
+
+Assembler and encoder
+
+- An instruction keeps its encoding form, such as `{rex}`, through branch relaxation.
+- RISC-V vector type words are read without regard to case.
+- AArch64 SVE `adr` accepts an extend with no amount or with `#0`.
+- A block comment inside a statement no longer ends it.
+- Zero data in a section that holds no bytes, such as `.long 0` in `.bss`, counts as size.
+- `.lcomm` and local `.comm` storage goes in the format's zero-fill section, which on Mach-O was a section the link mapped with no access, and has an object kind and size.
+- A common symbol takes the kind its format holds it as, so `.comm` assembles on COFF.
+- A private label's `.type` and `.size` stay on the symbol the object keeps.
+- A weak definition moved to its default on COFF is followed through equates and label differences.
+- A finish refused for an open frame or constant-time range changes nothing, so the frame can still be closed.
+- A plain wasm `else` with an empty arm is kept, and `(ref func)` element segments read their items as expressions.
+- A widened or narrowed SPIR-V selection accepts `OpCapability` and `OpExtension` additions.
+- A failed allocation while lifting narrowings is reported.
+- A diagnostic keeps mink's cause, and its caret stays under its byte after tabs.
+
+Inline assembly
+
+- A refused operand is the one that moves to another place, so blocks with constant operands are no longer refused.
+- A named constant is accepted as an immediate where its value fits the instruction.
+
+Disassembly and listing
+
+- Objects with two symbols of one name, such as statics joined by `ld -r`, assemble again.
+- Relocations into the line table, frames with another compiler's alignment factors, long RISC-V code marks and a system library's notes, priorities and warnings are read back.
+- Labels stand only where a statement starts, so a jump table no longer splits instructions.
+- A branch the assembler would shorten is kept long, and a resolved RISC-V `jal` keeps its number.
+- A label a branch names is no longer dropped beside a sequence such as `lla`.
+- A section whose COMDAT group has an empty signature is refused with the reason.
+- A Mach-O section stated without a segment is listed in the one its object has.
+
+Constant-time walk
+
+- `masc walk` follows a function's relocations, so jumps the link resolves and values it fills are no longer read as zero.
+- A RISC-V `vsetvli` with a stated length reads no earlier configuration state.
+- Every register and extent list of a call model is validated.
+
+Other
+
+- Reading a wasm export's name no longer reads freed memory.
+- Resolving `%pcrel_lo` operands is bounded in depth.
+- Expression nesting is limited to 256 levels.
+- SPIR-V ids are held to the universal id bound.
+- Escaped frame rules are owned by the object they are stated on.
+- A SPIR-V extended instruction set name is compared within its length.
+
 ## [0.9.8] - 2026-12-22
 
 ### Added

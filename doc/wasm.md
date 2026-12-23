@@ -20,10 +20,11 @@ directives of [the source page](source.md) do not apply. A line comment runs
 from `;;`.
 
 The reader takes the fields in passes, so a field may name what a later one
-defines. An inline `(import "m" "n")` is the import it abbreviates, a table's
-inline `(elem ...)` a table and an active segment, and a memory's inline
-`(data ...)` a memory and an active segment.
-Folded instructions are unfolded in the order they run.
+defines. Every import comes before the first function, table, memory, global or
+tag the module defines, and one after it is refused. An inline `(import "m"
+"n")` is the import it abbreviates, a table's inline `(elem ...)` a table and
+an active segment, and a memory's inline `(data ...)` a memory and an active
+segment. Folded instructions are unfolded in the order they run.
 
 Identifiers are `$` names. An index is its number or a `$` name its space
 holds, and a label its depth or the name of a block around it. Integers are
@@ -74,7 +75,8 @@ $ masc disassemble a.wasm -t wasi-wasm32
 The printer writes every index by its number, each function's type by
 `(type x)`, its instructions flat, one per line, and each segment in its full
 form. The `$` names are not kept. Assembling the printed text again gives a
-file of the same bytes.
+file of the same bytes. Only a module prints. A relocatable object is refused,
+as [Modules](disassembly.md#modules) says.
 
 A module of fields alone, with an import and a global:
 

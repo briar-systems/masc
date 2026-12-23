@@ -36,7 +36,9 @@ use std.types.size.usize;
 use std.types.string.str;
 use std.types.string.str_equals;
 use std.types.string.str_len;
+use std.types.string.str_view;
 use std.types.view.View;
+use std.types.view.view_eq_str;
 
 use A: std.allocator;
 use std.collections.vector;
@@ -45,9 +47,10 @@ use std.math.ieee;
 use number: std.text.parse;
 
 use mink.base.fail;
-use mink.base.store;
 use mink.catalog.arch;
+use coff_priority: mink.format.coff.neutral.priority;
 use mink.format.contract;
+use elf_priority: mink.format.elf.neutral.priority;
 use macho_naming: mink.format.macho.neutral.naming;
 use mink_group:   mink.model.group;
 use mink_reloc:   mink.model.reloc;
@@ -71,8 +74,10 @@ use masc.core.syntax;
 use masc.emit.line;
 use masc.format.dialect;
 use masc.syntax.expr;
+use masc.syntax.float;
 use masc.syntax.read;
 
+# the refusals of the section, comdat and symbol definition directives
 pub val UNKNOWN_TYPE:      str = "no section type has this name";
 pub val UNKNOWN_FLAG:      str = "the section flag is not supported";
 pub val FLAGS_KIND:        str = "the section's type cannot carry these flags";
@@ -119,53 +124,48 @@ pub tag Unwritten: u8 {
 # the key the object format's convention gives a section named `name`, as elf's `.text` and `.text.hot` take text and
 # mach-o's `__TEXT,__cstring` takes merged strings of one byte, none for none
 fun convention(n: *contract.Naming, name: View) opt[mink_section.Key] {
-    ret n.kind_of(store.Bytes{data: name.data, len: name.len});
+    ret n.kind_of(name);
 }
+
+# the type word of a section of bytes
+pub val PROGBITS: str = "progbits";
 
 # a section type word a `.section` states after `@`, which the object format's naming reads
 # ---
-# name: the word
+# name: the word, or the number of a type assemblers have no word for, as SHT_GNU_SFRAME's
 # bits: whether a section of it holds bytes
 rec Type {
     name: str;
     bits: bool;
 }
 
-val TYPES: [6]Type = [6]Type{
-    Type{name: "progbits", bits: true},
+val TYPE_COUNT: usize            = 7;
+val TYPES:      [TYPE_COUNT]Type = [TYPE_COUNT]Type{
+    Type{name: PROGBITS, bits: true},
     Type{name: "nobits", bits: false},
     Type{name: "note", bits: true},
     Type{name: "init_array", bits: true},
     Type{name: "fini_array", bits: true},
     Type{name: "preinit_array", bits: true},
+    Type{name: "0x6ffffff4", bits: true},
 };
-
-fun same(v: View, s: str) bool {
-    val n: usize = str_len(s);
-    if (v.len != n) { ret false; }
-    var i: usize = 0;
-    for (i < n) {
-        if (v.data[i] != s[i]) { ret false; }
-        i = i + 1;
-    }
-    ret true;
-}
 
 fun type_named(v: View) *Type {
     var i: usize = 0;
-    for (i < 6) {
-        if (same(v, TYPES[i].name)) { ret ?TYPES[i]; }
+    for (i < TYPE_COUNT) {
+        if (view_eq_str(v, TYPES[i].name)) { ret ?TYPES[i]; }
         i = i + 1;
     }
     ret nil;
 }
 
-# the attributes of a section named `name` with none stated, by the object format's naming `n`: its convention's kind,
-# that kind's flags and the key's element size, or bytes with no flags, the name left for the caller to state
-pub fun conventional(n: *contract.Naming, name: View) build_state.Spec {
+# the attributes of a section named `name` with none stated, by the object format's naming `n` and the dialect's
+# sections `d`: its convention's kind, that kind's flags and the key's element size, or bytes with no flags, collected
+# as the format collects a section in no group, the name left for the caller to state
+pub fun conventional(n: *contract.Naming, d: *dialect.Sections, name: View) build_state.Spec {
     val opt_convention: opt[mink_section.Key] = convention(n, name);
-    if (sel opt_convention.none) { ret build_state.Spec{name: opt[str].none{}, kind: ?mink_section.METADATA, flags: 0, disposition: ?mink_section.WHOLE, entsize: 0}; }
-    ret build_state.Spec{name: opt[str].none{}, kind: opt_convention.some.kind, flags: opt_convention.some.kind.flags, disposition: ?mink_section.WHOLE, entsize: opt_convention.some.entsize};
+    if (sel opt_convention.none) { ret build_state.Spec{name: opt[str].none{}, kind: ?mink_section.METADATA, flags: 0, disposition: d.plain(?mink_section.METADATA, name), entsize: 0}; }
+    ret build_state.Spec{name: opt[str].none{}, kind: opt_convention.some.kind, flags: opt_convention.some.kind.flags, disposition: d.plain(opt_convention.some.kind, name), entsize: opt_convention.some.entsize};
 }
 
 # a letter of a `.section` flag string and the flag it states
@@ -196,7 +196,7 @@ pub val ORDER_LETTER: u8 = 'o';
 
 # the flags spelled by a `.section` flag string, refused at the letter it does not support, `grouped` set when it holds
 # the group letter and `ordered` when it holds the order letter
-fun flags_of(args: *model.Args, rd: *syntax.Reader, spelled: View, at: usize, grouped: *bool, ordered: *bool) res[mink_section.Flags, diagnostic.Diagnostic] {
+fun flags_of(rd: *syntax.Reader, spelled: View, at: usize, grouped: *bool, ordered: *bool) res[mink_section.Flags, diagnostic.Diagnostic] {
     var f: mink_section.Flags = 0;
     var i: usize              = 0;
     for (i < spelled.len) {
@@ -241,17 +241,24 @@ pub fun flag_string(flags: mink_section.Flags, out: *u8) opt[usize] {
 # the key `.section name, "flags", @type, entsize` states, as the object format's naming `n` classifies a section of the
 # name, type word, flags and element size, none where it gives such a section no key
 fun stated_kind(n: *contract.Naming, name: View, t: *Type, flags: mink_section.Flags, entsize: u64) opt[mink_section.Key] {
-    val res_kind_for: res[mink_section.Key, fail.Fail] = n.kind_for(store.Bytes{data: name.data, len: name.len}, t.name, flags, entsize);
+    val res_kind_for: res[mink_section.Key, fail.Fail] = n.kind_for(name, t.name, flags, entsize);
     if (sel res_kind_for.err) { ret opt[mink_section.Key].none{}; }
     ret opt[mink_section.Key].some{res_kind_for.ok};
+}
+
+# the flags a section of `kind` holds whatever its header states: its kind's, less loading for a note, as gABI's notes
+# are loaded or not
+fun required(kind: *mink_section.Kind) mink_section.Flags {
+    if (mink_section.has(kind, mink_section.NOTE)) { ret kind.flags & ~mink_section.ALLOC; }
+    ret kind.flags;
 }
 
 # the type a `.section` states for the section `name` of `kind` with `flags` and entries of `entsize` so it reads back
 # to that kind under the object format's naming `n`, none when no type does
 pub fun section_type(n: *contract.Naming, name: View, kind: *mink_section.Kind, flags: mink_section.Flags, entsize: u64) opt[str] {
-    if ((kind.flags & flags) != kind.flags) { ret opt[str].none{}; }
+    if ((required(kind) & ~flags) != 0) { ret opt[str].none{}; }
     var i: usize = 0;
-    for (i < 6) {
+    for (i < TYPE_COUNT) {
         val t:               *Type                 = ?TYPES[i];
         val opt_stated_kind: opt[mink_section.Key] = stated_kind(n, name, t, flags, entsize);
         if (sel opt_stated_kind.some && opt_stated_kind.some.kind == kind) { ret opt[str].some{t.name}; }
@@ -272,7 +279,7 @@ fun section_name(m: *model.Assembler, rd: *syntax.Reader) res[View, diagnostic.D
 }
 
 # `, word, number` read when the dialect keeps sections of one name apart by a unique number and its word is next, the
-# number it opens the section apart with; none, with nothing read, otherwise. a dialect that keeps them apart by their
+# number it opens the section apart with, none, with nothing read, otherwise. a dialect that keeps them apart by their
 # leader states a selection, which the section's grammar reads
 fun apart(m: *model.Assembler, rd: *syntax.Reader) res[opt[u64], diagnostic.Diagnostic] {
     val back:       usize         = rd.at;
@@ -333,7 +340,7 @@ fun section(m: *model.Assembler, args: *model.Args, push: bool) err[diagnostic.D
     val at:       usize                            = rd.at;
     val res_name: res[View, diagnostic.Diagnostic] = section_name(m, rd);
     if (sel res_name.err) { ret err[diagnostic.Diagnostic].err{res_name.err}; }
-    var spec:       build_state.Spec = conventional(model.naming(m), res_name.ok);
+    var spec:       build_state.Spec = conventional(model.naming(m), m.dialect.sections, res_name.ok);
     var stated:     bool             = false;
     var opt_unique: opt[u64]         = opt[u64].none{};
     var keys:       model.Keys       = model.NO_KEYS;
@@ -348,7 +355,7 @@ fun section(m: *model.Assembler, args: *model.Args, push: bool) err[diagnostic.D
         if (sel res_spelled.err) { ret err[diagnostic.Diagnostic].err{res_spelled.err}; }
         var grouped:   bool                                           = false;
         var ordered:   bool                                           = false;
-        val res_flags: res[mink_section.Flags, diagnostic.Diagnostic] = flags_of(args, rd, res_spelled.ok, flags_at, ?grouped, ?ordered);
+        val res_flags: res[mink_section.Flags, diagnostic.Diagnostic] = flags_of(rd, res_spelled.ok, flags_at, ?grouped, ?ordered);
         if (sel res_flags.err) { ret err[diagnostic.Diagnostic].err{res_flags.err}; }
         val merging: bool = (res_flags.ok & mink_section.MERGE) != 0;
         # the type the name's convention takes, bytes or none, until one is stated
@@ -418,18 +425,21 @@ fun section(m: *model.Assembler, args: *model.Args, push: bool) err[diagnostic.D
         val opt_kind: opt[mink_section.Key] = stated_kind(model.naming(m), res_name.ok, t, res_flags.ok, spec.entsize);
         if (sel opt_kind.none) { ret err[diagnostic.Diagnostic].err{read.refuse(rd, NO_KIND, flags_at, rd.at - flags_at)}; }
         spec.kind = opt_kind.some.kind;
-        if ((spec.kind.flags & res_flags.ok) != spec.kind.flags) { ret err[diagnostic.Diagnostic].err{read.refuse(rd, FLAGS_KIND, flags_at, rd.at - flags_at)}; }
-        spec.flags = res_flags.ok;
+        if ((required(spec.kind) & ~res_flags.ok) != 0) { ret err[diagnostic.Diagnostic].err{read.refuse(rd, FLAGS_KIND, flags_at, rd.at - flags_at)}; }
+        spec.flags       = res_flags.ok;
+        spec.disposition = m.dialect.sections.plain(spec.kind, res_name.ok);
     }
+    # a table of functions the loader runs states its priority in its name
+    spec.priority = elf_priority.stated(spec.kind, res_name.ok.data, res_name.ok.len);
     val err_rest: err[diagnostic.Diagnostic] = model.ended(rd);
     if (sel err_rest.err) { ret err_rest; }
     if (push) {
-        val err_pushed: err[str] = model.push_section(m);
-        if (sel err_pushed.err) { ret err[diagnostic.Diagnostic].err{read.refuse(rd, err_pushed.err, at, 0)}; }
+        val err_pushed: err[build_refusal.Refusal] = model.push_section(m);
+        if (sel err_pushed.err) { ret err[diagnostic.Diagnostic].err{model.carrying(read.refuse(rd, "", at, 0), err_pushed.err)}; }
     }
     keys.unique = opt_unique;
-    val err_entered: err[str] = model.enter_kept(m, res_name.ok, spec, stated, keys);
-    if (sel err_entered.err) { ret err[diagnostic.Diagnostic].err{read.refuse(rd, err_entered.err, at, res_name.ok.len)}; }
+    val err_entered: err[build_refusal.Refusal] = model.enter_kept(m, res_name.ok, spec, stated, keys);
+    if (sel err_entered.err) { ret err[diagnostic.Diagnostic].err{model.carrying(read.refuse(rd, "", at, res_name.ok.len), err_entered.err)}; }
     ret err[diagnostic.Diagnostic].ok{};
 }
 
@@ -437,7 +447,7 @@ fun section(m: *model.Assembler, args: *model.Args, push: bool) err[diagnostic.D
 fun word_of(words: dialect.Words, v: View) opt[str] {
     var i: u32 = 0;
     for (i < words.len) {
-        if (same(v, words.at[i])) { ret opt[str].some{words.at[i]}; }
+        if (view_eq_str(v, words.at[i])) { ret opt[str].some{words.at[i]}; }
         i = i + 1;
     }
     ret opt[str].none{};
@@ -447,7 +457,7 @@ fun word_of(words: dialect.Words, v: View) opt[str] {
 fun attribute_of(d: *dialect.Sections, v: View) opt[*dialect.Attribute] {
     var i: u32 = 0;
     for (i < d.attributes.len) {
-        if (same(v, d.attributes.at[i].word)) { ret opt[*dialect.Attribute].some{?d.attributes.at[i]}; }
+        if (view_eq_str(v, d.attributes.at[i].word)) { ret opt[*dialect.Attribute].some{?d.attributes.at[i]}; }
         i = i + 1;
     }
     ret opt[*dialect.Attribute].none{};
@@ -473,7 +483,7 @@ fun pointer_width(m: *model.Assembler) u64 {
 # the key mach-o's naming gives a section named `name` of type word `word` and flags `flags`, its literal pointers
 # `pointer` bytes wide
 fun macho_key(n: *contract.Naming, name: View, word: str, flags: mink_section.Flags, pointer: u64) opt[mink_section.Key] {
-    val res_kind_for: res[mink_section.Key, fail.Fail] = n.kind_for(store.Bytes{data: name.data, len: name.len}, word, flags, pointer);
+    val res_kind_for: res[mink_section.Key, fail.Fail] = n.kind_for(name, word, flags, pointer);
     if (sel res_kind_for.err) { ret opt[mink_section.Key].none{}; }
     ret opt[mink_section.Key].some{res_kind_for.ok};
 }
@@ -497,7 +507,7 @@ fun macho_section(m: *model.Assembler, args: *model.Args, push: bool) err[diagno
     }
     if (commas != 1 || rd.text[rd.at - 1] == ',' || rd.text[at] == ',') { ret err[diagnostic.Diagnostic].err{read.refuse(rd, SEGMENTED, at, rd.at - at)}; }
     val name:   View             = read.span(rd, at, rd.at - at);
-    var spec:   build_state.Spec = conventional(model.naming(m), name);
+    var spec:   build_state.Spec = conventional(model.naming(m), m.dialect.sections, name);
     var stated: bool             = false;
     read.skip(rd);
     if (read.take(rd, ",")) {
@@ -506,7 +516,7 @@ fun macho_section(m: *model.Assembler, args: *model.Args, push: bool) err[diagno
         if (sel res_word.err) { ret err[diagnostic.Diagnostic].err{res_word.err}; }
         val opt_spelled: opt[str] = word_of(d.types, res_word.ok);
         if (sel opt_spelled.none) { ret err[diagnostic.Diagnostic].err{read.refuse(rd, UNKNOWN_TYPE, type_at, rd.at - type_at)}; }
-        var flags: mink_section.Flags = dialect.macho_mapped(store.Bytes{data: name.data, len: name.len});
+        var flags: mink_section.Flags = dialect.macho_mapped(name);
         read.skip(rd);
         if (read.take(rd, ",")) {
             for {
@@ -524,32 +534,35 @@ fun macho_section(m: *model.Assembler, args: *model.Args, push: bool) err[diagno
         }
         val opt_key: opt[mink_section.Key] = macho_key(model.naming(m), name, opt_spelled.some, flags, pointer_width(m));
         if (sel opt_key.none) { ret err[diagnostic.Diagnostic].err{read.refuse(rd, NO_KIND, type_at, rd.at - type_at)}; }
-        spec.kind    = opt_key.some.kind;
-        spec.flags   = opt_key.some.kind.flags;
-        spec.entsize = opt_key.some.entsize;
-        stated       = true;
+        spec.kind        = opt_key.some.kind;
+        spec.flags       = opt_key.some.kind.flags;
+        spec.disposition = d.plain(spec.kind, name);
+        spec.entsize     = opt_key.some.entsize;
+        stated           = true;
     }
     val err_rest: err[diagnostic.Diagnostic] = model.ended(rd);
     if (sel err_rest.err) { ret err_rest; }
     if (push) {
-        val err_pushed: err[str] = model.push_section(m);
-        if (sel err_pushed.err) { ret err[diagnostic.Diagnostic].err{read.refuse(rd, err_pushed.err, at, 0)}; }
+        val err_pushed: err[build_refusal.Refusal] = model.push_section(m);
+        if (sel err_pushed.err) { ret err[diagnostic.Diagnostic].err{model.carrying(read.refuse(rd, "", at, 0), err_pushed.err)}; }
     }
-    val err_entered: err[str] = model.enter_kept(m, name, spec, stated, model.NO_KEYS);
-    if (sel err_entered.err) { ret err[diagnostic.Diagnostic].err{read.refuse(rd, err_entered.err, at, name.len)}; }
+    val err_entered: err[build_refusal.Refusal] = model.enter_kept(m, name, spec, stated, model.NO_KEYS);
+    if (sel err_entered.err) { ret err[diagnostic.Diagnostic].err{model.carrying(read.refuse(rd, "", at, name.len), err_entered.err)}; }
     ret err[diagnostic.Diagnostic].ok{};
 }
 
 # what a coff flag string states: the content word of its last content letter, nil for none, and the neutral flags of
 # a section that starts allocated
 # ---
-# type:  the content word
-# flags: the flags
-# bad:   the index of a letter no row of the dialect reads, none when every one is
+# type:    the content word
+# flags:   the flags
+# cleared: the flags a letter states the section lacks, as `r` states it is not writable
+# bad:     the index of a letter no row of the dialect reads, none when every one is
 pub rec Lettered {
-    type:  str;
-    flags: mink_section.Flags;
-    bad:   opt[usize];
+    type:    str;
+    flags:   mink_section.Flags;
+    cleared: mink_section.Flags;
+    bad:     opt[usize];
 }
 
 # the flag string `spelled` read by the letters of the dialect's sections `d`
@@ -567,8 +580,9 @@ pub fun coff_letters(d: *dialect.Sections, spelled: View) Lettered {
         }
         val l: *dialect.Letter = ?d.letters.at[k];
         if (l.type != nil) { out.type = l.type; }
-        out.flags = (out.flags | l.sets) & ~l.clears;
-        i         = i + 1;
+        out.flags   = (out.flags | l.sets) & ~l.clears;
+        out.cleared = (out.cleared & ~l.sets) | l.clears;
+        i           = i + 1;
     }
     ret out;
 }
@@ -580,26 +594,33 @@ val INITIALIZED: str = "cnt_initialized_data";
 fun coff_key(n: *contract.Naming, name: View, l: Lettered) opt[mink_section.Key] {
     var t: str = l.type;
     if (t == nil) { t = INITIALIZED; }
-    val res_kind_for: res[mink_section.Key, fail.Fail] = n.kind_for(store.Bytes{data: name.data, len: name.len}, t, l.flags, 0);
+    val res_kind_for: res[mink_section.Key, fail.Fail] = n.kind_for(name, t, l.flags, 0);
     if (sel res_kind_for.err) { ret opt[mink_section.Key].none{}; }
     ret opt[mink_section.Key].some{res_kind_for.ok};
+}
+
+# the flags of a section of `kind` opened by the flag string read as `l`: its kind's, as coff states thread-local data
+# by its name alone, but for those a letter states it lacks, and every one a letter sets
+fun coff_flags(kind: *mink_section.Kind, l: Lettered) mink_section.Flags {
+    ret (kind.flags & ~l.cleared) | l.flags;
 }
 
 # the selection of the dialect's sections `d` spelled `v`, none for none
 fun selection_of(d: *dialect.Sections, v: View) opt[*dialect.Selection] {
     var i: u32 = 0;
     for (i < d.selections.len) {
-        if (same(v, d.selections.at[i].word)) { ret opt[*dialect.Selection].some{?d.selections.at[i]}; }
+        if (view_eq_str(v, d.selections.at[i].word)) { ret opt[*dialect.Selection].some{?d.selections.at[i]}; }
         i = i + 1;
     }
     ret opt[*dialect.Selection].none{};
 }
 
-# `.section name[, "flags"[, selection, symbol]]` read and entered, after a push when `push`. the flags' letters state the section's content word and its neutral flags, and a selection
-# puts it in the comdat group the symbol signs, kept by the selection's rule, apart from every section of its name in
-# another group. an associative selection's symbol locates the leader section it is kept with instead, as a link-order
-# section's names the section it is ordered after (`model.linked`), apart from every section of its name with another
-# leader
+# `.section name[, "flags"[, selection, symbol]]` read and entered, after a push when `push`. the flags' letters state
+# the section's content word and its neutral flags, and a selection puts it in the comdat group the symbol signs, kept
+# by the selection's rule, apart from every section of its name in another group. an associative selection's symbol
+# locates the leader section it is kept with instead, as a link-order section's names the section it is ordered after
+# (`model.linked`), apart from every section of its name with another leader. a section under a selection is dropped
+# unless something reaches it, and any other is kept as coff keeps it
 fun coff_section(m: *model.Assembler, args: *model.Args, push: bool) err[diagnostic.Diagnostic] {
     val rd:       *syntax.Reader                   = args.reader;
     val d:        *dialect.Sections                = m.dialect.sections;
@@ -607,8 +628,8 @@ fun coff_section(m: *model.Assembler, args: *model.Args, push: bool) err[diagnos
     val res_name: res[View, diagnostic.Diagnostic] = section_name(m, rd);
     if (sel res_name.err) { ret err[diagnostic.Diagnostic].err{res_name.err}; }
     val bridges: *dialect.Bridges = m.dialect.bridges;
-    if (bridges != nil && same(res_name.ok, bridges.section)) { ret bridge_section(m, rd, push, at, res_name.ok.len); }
-    var spec:   build_state.Spec = conventional(model.naming(m), res_name.ok);
+    if (bridges != nil && view_eq_str(res_name.ok, bridges.section)) { ret bridge_section(m, rd, push, at, res_name.ok.len); }
+    var spec:   build_state.Spec = conventional(model.naming(m), m.dialect.sections, res_name.ok);
     var stated: bool             = false;
     var keys:   model.Keys       = model.NO_KEYS;
     read.skip(rd);
@@ -621,11 +642,11 @@ fun coff_section(m: *model.Assembler, args: *model.Args, push: bool) err[diagnos
         if (sel l.bad.some) { ret err[diagnostic.Diagnostic].err{read.refuse(rd, UNKNOWN_FLAG, flags_at + 1 + l.bad.some, 1)}; }
         val opt_key: opt[mink_section.Key] = coff_key(model.naming(m), res_name.ok, l);
         if (sel opt_key.none) { ret err[diagnostic.Diagnostic].err{read.refuse(rd, NO_KIND, flags_at, rd.at - flags_at)}; }
-        # a kind coff states by its name, as thread-local data, holds its kind's flags whatever the letters state
-        spec.kind    = opt_key.some.kind;
-        spec.flags   = l.flags | opt_key.some.kind.flags;
-        spec.entsize = 0;
-        stated       = true;
+        spec.kind        = opt_key.some.kind;
+        spec.flags       = coff_flags(spec.kind, l);
+        spec.disposition = d.plain(spec.kind, res_name.ok);
+        spec.entsize     = 0;
+        stated           = true;
         read.skip(rd);
         if (read.take(rd, ",")) {
             val word_at_: usize                            = rd.at;
@@ -639,7 +660,8 @@ fun coff_section(m: *model.Assembler, args: *model.Args, push: bool) err[diagnos
             val sig_at:        usize                            = rd.at;
             val res_signature: res[View, diagnostic.Diagnostic] = model.symbol_name(m, rd);
             if (sel res_signature.err) { ret err[diagnostic.Diagnostic].err{read.refuse(rd, COMDAT_SYMBOL, sig_at, 0)}; }
-            keys.rule = opt_chosen.some.rule;
+            keys.rule        = opt_chosen.some.rule;
+            spec.disposition = ?mink_section.WHOLE;
             if (mink_group.has(opt_chosen.some.rule, mink_group.ASSOCIATIVE)) {
                 val opt_leader: opt[build_state.Section] = model.linked(m, res_signature.ok);
                 if (sel opt_leader.none) { ret err[diagnostic.Diagnostic].err{read.refuse(rd, UNLED, sig_at, rd.at - sig_at)}; }
@@ -648,14 +670,16 @@ fun coff_section(m: *model.Assembler, args: *model.Args, push: bool) err[diagnos
             or { keys.group = opt[View].some{res_signature.ok}; }
         }
     }
+    # a table of functions the loader runs states its priority in its name
+    spec.priority = coff_priority.stated(spec.kind, res_name.ok.data, res_name.ok.len);
     val err_rest: err[diagnostic.Diagnostic] = model.ended(rd);
     if (sel err_rest.err) { ret err_rest; }
     if (push) {
-        val err_pushed: err[str] = model.push_section(m);
-        if (sel err_pushed.err) { ret err[diagnostic.Diagnostic].err{read.refuse(rd, err_pushed.err, at, 0)}; }
+        val err_pushed: err[build_refusal.Refusal] = model.push_section(m);
+        if (sel err_pushed.err) { ret err[diagnostic.Diagnostic].err{model.carrying(read.refuse(rd, "", at, 0), err_pushed.err)}; }
     }
-    val err_entered: err[str] = model.enter_kept(m, res_name.ok, spec, stated, keys);
-    if (sel err_entered.err) { ret err[diagnostic.Diagnostic].err{read.refuse(rd, err_entered.err, at, res_name.ok.len)}; }
+    val err_entered: err[build_refusal.Refusal] = model.enter_kept(m, res_name.ok, spec, stated, keys);
+    if (sel err_entered.err) { ret err[diagnostic.Diagnostic].err{model.carrying(read.refuse(rd, "", at, res_name.ok.len), err_entered.err)}; }
     ret err[diagnostic.Diagnostic].ok{};
 }
 
@@ -672,11 +696,11 @@ fun bridge_section(m: *model.Assembler, rd: *syntax.Reader, push: bool, at: usiz
     val err_rest: err[diagnostic.Diagnostic] = model.ended(rd);
     if (sel err_rest.err) { ret err_rest; }
     if (push) {
-        val err_pushed: err[str] = model.push_section(m);
-        if (sel err_pushed.err) { ret err[diagnostic.Diagnostic].err{read.refuse(rd, err_pushed.err, at, 0)}; }
+        val err_pushed: err[build_refusal.Refusal] = model.push_section(m);
+        if (sel err_pushed.err) { ret err[diagnostic.Diagnostic].err{model.carrying(read.refuse(rd, "", at, 0), err_pushed.err)}; }
     }
-    val err_entered: err[str] = model.enter_bridges(m);
-    if (sel err_entered.err) { ret err[diagnostic.Diagnostic].err{read.refuse(rd, err_entered.err, at, len)}; }
+    val err_entered: err[build_refusal.Refusal] = model.enter_bridges(m);
+    if (sel err_entered.err) { ret err[diagnostic.Diagnostic].err{model.carrying(read.refuse(rd, "", at, len), err_entered.err)}; }
     ret err[diagnostic.Diagnostic].ok{};
 }
 
@@ -751,12 +775,15 @@ pub fun macho_header(out: *vector.Vector[u8], n: *contract.Naming, d: *dialect.S
         or (!plain_byte(c)) { ret err[Unwritten].err{Unwritten.quoted{}}; }
         i = i + 1;
     }
-    # metadata mink's reader names by its section alone lies in the metadata segment, so its name is written there
+    # a name that spells no segment is written in the one mink's writer gives the section
     var full:  [MACHO_QUALIFIED]u8;
     var named: View = name;
-    if (commas == 0 && kind == ?mink_section.METADATA && name.len <= MACHO_PART) {
-        named  = qualified(macho_naming.METADATA_SEGMENT, name, ?full[0]);
-        commas = 1;
+    if (commas == 0 && name.len <= MACHO_PART) {
+        val res_segment: res[str, fail.Fail] = macho_naming.segment_of(kind, flags);
+        if (sel res_segment.ok) {
+            named  = qualified(res_segment.ok, name, ?full[0]);
+            commas = 1;
+        }
     }
     if (commas != 1) { ret err[Unwritten].err{Unwritten.quoted{}}; }
     # compact unwind entries are records of the size the architecture states, which mink's reader gives them and no
@@ -764,13 +791,13 @@ pub fun macho_header(out: *vector.Vector[u8], n: *contract.Naming, d: *dialect.S
     var stated: u64 = entsize;
     if (kind.use == ?mink_section.CONSUMED_UNWIND) { stated = 0; }
     var word: str                = nil;
-    val c:    build_state.Spec   = conventional(n, named);
+    val c:    build_state.Spec   = conventional(n, d, named);
     var attr: *dialect.Attribute = nil;
     if (coalesced || c.kind != kind || c.flags != flags || c.entsize != stated) {
         # each type word alone, then with each attribute, only the coalesced one for a section of coalesced definitions
         var a: u32 = 0;
         for (a <= d.attributes.len && word == nil) {
-            var with: mink_section.Flags = dialect.macho_mapped(store.Bytes{data: named.data, len: named.len});
+            var with: mink_section.Flags = dialect.macho_mapped(named);
             if (a > 0) { with = (with | d.attributes.at[a - 1].sets) & ~d.attributes.at[a - 1].clears; }
             var k: u32 = 0;
             for (k < d.types.len && word == nil) {
@@ -802,8 +829,7 @@ pub fun macho_header(out: *vector.Vector[u8], n: *contract.Naming, d: *dialect.S
 
 # the coff flag string that reads back to `kind` and `flags` for a section named `name`, its content letter first, then
 # `w` or `r`, and `n` for a section the link removes or else `D` for one it drops, as `"xr"`, `"dw"` and `"drn"`, into
-# `out`, which holds four
-# bytes. none when no content letter's string reads back to them
+# `out`, which holds four bytes. none when no content letter's string reads back to them
 fun coff_string(n: *contract.Naming, d: *dialect.Sections, name: View, kind: *mink_section.Kind, flags: mink_section.Flags, out: *u8) opt[usize] {
     var k: u32 = 0;
     for (k < d.letters.len) {
@@ -828,7 +854,7 @@ fun coff_string(n: *contract.Naming, d: *dialect.Sections, name: View, kind: *mi
         if (sel read_.bad.some) { cnt; }
         val opt_key: opt[mink_section.Key] = coff_key(n, name, read_);
         if (sel opt_key.some) {
-            if (opt_key.some.kind == kind && opt_key.some.entsize == 0 && (read_.flags | kind.flags) == flags) { ret opt[usize].some{len}; }
+            if (opt_key.some.kind == kind && opt_key.some.entsize == 0 && coff_flags(kind, read_) == flags) { ret opt[usize].some{len}; }
         }
     }
     ret opt[usize].none{};
@@ -865,13 +891,9 @@ pub fun coff_header(out: *vector.Vector[u8], n: *contract.Naming, d: *dialect.Se
     ret err[Unwritten].ok{};
 }
 
-fun failed(args: *model.Args, k: u32, e: err[str]) err[diagnostic.Diagnostic] {
-    if (sel e.err) { ret err[diagnostic.Diagnostic].err{model.refuse(args, k, e.err)}; }
-    ret err[diagnostic.Diagnostic].ok{};
-}
-
+# a builder's or model's refusal as a diagnostic at operand `k`
 fun built(args: *model.Args, k: u32, e: err[build_refusal.Refusal]) err[diagnostic.Diagnostic] {
-    if (sel e.err) { ret err[diagnostic.Diagnostic].err{model.refuse(args, k, e.err.message)}; }
+    if (sel e.err) { ret err[diagnostic.Diagnostic].err{model.carrying(model.refuse(args, k, ""), e.err)}; }
     ret err[diagnostic.Diagnostic].ok{};
 }
 
@@ -879,8 +901,8 @@ fun built(args: *model.Args, k: u32, e: err[build_refusal.Refusal]) err[diagnost
 # convention states
 pub fun named_section(m: *model.Assembler, args: *model.Args) err[diagnostic.Diagnostic] {
     val n:    *dialect.Named = ?m.dialect.sections.named.at[args.directive.param::u32];
-    val name: View           = View{data: n.name, len: str_len(n.name)};
-    ret failed(args, 0, model.enter(m, name, conventional(model.naming(m), name), false, opt[u64].none{}));
+    val name: View           = str_view(n.name);
+    ret built(args, 0, model.enter(m, name, conventional(model.naming(m), m.dialect.sections, name), false, opt[u64].none{}));
 }
 
 # `.section` read in the dialect's grammar, after a push when `push`
@@ -900,7 +922,7 @@ fun do_pushsection(m: *model.Assembler, args: *model.Args) err[diagnostic.Diagno
 }
 
 fun do_popsection(m: *model.Assembler, args: *model.Args) err[diagnostic.Diagnostic] {
-    ret failed(args, 0, model.pop_section(m));
+    ret built(args, 0, model.pop_section(m));
 }
 
 # every section cut at its symbols, as mach-o states for the whole file
@@ -920,6 +942,7 @@ pub rec Keyed {
     kind:      *mink_section.Kind;
 }
 
+# the keyed directives
 pub val KEYED_COUNT: usize              = 2;
 pub val KEYED:       [KEYED_COUNT]Keyed = [KEYED_COUNT]Keyed{
     Keyed{directive: ".strings", kind: ?mink_section.MERGED_STRINGS},
@@ -946,8 +969,8 @@ fun do_keyed(m: *model.Assembler, args: *model.Args) err[diagnostic.Diagnostic] 
     val res_named: res[str, fail.Fail] = model.naming(m).name_of(key);
     if (res_size.ok == 0 || sel res_named.err) { ret err[diagnostic.Diagnostic].err{model.refuse(args, 0, UNKEYED)}; }
     val res_made: res[build_state.Section, build_refusal.Refusal] = build_section.make(model.builder(m), build_state.Spec{name: opt[str].none{}, kind: kind, flags: kind.flags, disposition: ?mink_section.WHOLE, entsize: res_size.ok, apart: !build_section.cuts(model.builder(m)), priority: opt[u32].none{}});
-    if (sel res_made.err) { ret err[diagnostic.Diagnostic].err{model.refuse(args, 0, res_made.err.message)}; }
-    ret failed(args, 0, model.switch_to(m, res_made.ok));
+    if (sel res_made.err) { ret err[diagnostic.Diagnostic].err{model.carrying(model.refuse(args, 0, ""), res_made.err)}; }
+    ret built(args, 0, model.switch_to(m, res_made.ok));
 }
 
 # `.copy name, identity`: the copy of the merged definition `name` of that identity (mink.model.merged) continued from
@@ -964,8 +987,8 @@ fun do_copy(m: *model.Assembler, args: *model.Args) err[diagnostic.Diagnostic] {
     val res_identity: res[i64, diagnostic.Diagnostic] = model.constant_or(args, 1, 0);
     if (sel res_identity.err) { ret err[diagnostic.Diagnostic].err{res_identity.err}; }
     val res_made: res[build_state.Section, build_refusal.Refusal] = build_section.copy_at(b, opt_current.some, named.name, res_identity.ok:~u64);
-    if (sel res_made.err) { ret err[diagnostic.Diagnostic].err{model.refuse(args, 0, res_made.err.message)}; }
-    ret failed(args, 0, model.switch_to(m, res_made.ok));
+    if (sel res_made.err) { ret err[diagnostic.Diagnostic].err{model.carrying(model.refuse(args, 0, ""), res_made.err)}; }
+    ret built(args, 0, model.switch_to(m, res_made.ok));
 }
 
 # the directive that names the object, which a source states over the name its maker gave
@@ -976,7 +999,7 @@ pub val OBJECT: str = ".object";
 fun do_object(m: *model.Assembler, args: *model.Args) err[diagnostic.Diagnostic] {
     val v: model.Argument = args.items[0].value;
     if (!sel v.string) { ret err[diagnostic.Diagnostic].err{model.refuse(args, 0, model.NOT_A_STRING)}; }
-    ret built(args, 0, build.name_object(model.builder(m), View{data: v.string.data, len: v.string.len}));
+    ret built(args, 0, build.name_object(model.builder(m), v.string));
 }
 
 # the directives that begin and end a range of code built to run in constant time
@@ -1015,7 +1038,7 @@ fun do_addrsig(m: *model.Assembler, args: *model.Args) err[diagnostic.Diagnostic
 }
 
 fun do_previous(m: *model.Assembler, args: *model.Args) err[diagnostic.Diagnostic] {
-    ret failed(args, 0, model.swap_previous(m));
+    ret built(args, 0, model.swap_previous(m));
 }
 
 # each named symbol given the binding the row's parameter indexes
@@ -1026,7 +1049,7 @@ fun do_binding(m: *model.Assembler, args: *model.Args) err[diagnostic.Diagnostic
     for (k < args.count) {
         val res_symbol: res[build_state.Label, diagnostic.Diagnostic] = model.symbol(m, args, k);
         if (sel res_symbol.err) { ret err[diagnostic.Diagnostic].err{res_symbol.err}; }
-        val err_done: err[diagnostic.Diagnostic] = failed(args, k, model.declare_binding(m, res_symbol.ok, BINDINGS[args.directive.param]));
+        val err_done: err[diagnostic.Diagnostic] = built(args, k, model.declare_binding(m, res_symbol.ok, BINDINGS[args.directive.param]));
         if (sel err_done.err) { ret err_done; }
         k = k + 1;
     }
@@ -1055,7 +1078,7 @@ fun do_search(m: *model.Assembler, args: *model.Args) err[diagnostic.Diagnostic]
     for (k < args.count) {
         val res_symbol: res[build_state.Label, diagnostic.Diagnostic] = model.symbol(m, args, k);
         if (sel res_symbol.err) { ret err[diagnostic.Diagnostic].err{res_symbol.err}; }
-        val err_done: err[diagnostic.Diagnostic] = failed(args, k, model.declare_search(m, res_symbol.ok, SEARCHES[args.directive.param]));
+        val err_done: err[diagnostic.Diagnostic] = built(args, k, model.declare_search(m, res_symbol.ok, SEARCHES[args.directive.param]));
         if (sel err_done.err) { ret err_done; }
         k = k + 1;
     }
@@ -1082,7 +1105,7 @@ fun do_symbol_index(m: *model.Assembler, args: *model.Args) err[diagnostic.Diagn
     for (k < args.count) {
         val res_symbol: res[build_state.Label, diagnostic.Diagnostic] = model.symbol(m, args, k);
         if (sel res_symbol.err) { ret err[diagnostic.Diagnostic].err{res_symbol.err}; }
-        val err_done: err[diagnostic.Diagnostic] = failed(args, k, model.bridge_index(m, res_symbol.ok, model.position(args, k)));
+        val err_done: err[diagnostic.Diagnostic] = built(args, k, model.bridge_index(m, res_symbol.ok, model.position(args, k)));
         if (sel err_done.err) { ret err_done; }
         k = k + 1;
     }
@@ -1097,7 +1120,7 @@ fun do_visibility(m: *model.Assembler, args: *model.Args) err[diagnostic.Diagnos
     for (k < args.count) {
         val res_symbol: res[build_state.Label, diagnostic.Diagnostic] = model.symbol(m, args, k);
         if (sel res_symbol.err) { ret err[diagnostic.Diagnostic].err{res_symbol.err}; }
-        val err_done: err[diagnostic.Diagnostic] = failed(args, k, model.declare_visibility(m, res_symbol.ok, VISIBILITIES[args.directive.param]));
+        val err_done: err[diagnostic.Diagnostic] = built(args, k, model.declare_visibility(m, res_symbol.ok, VISIBILITIES[args.directive.param]));
         if (sel err_done.err) { ret err_done; }
         k = k + 1;
     }
@@ -1120,18 +1143,20 @@ rec Kind {
     kind: *symbol.Kind;
 }
 
-val KINDS: [5]Kind = [5]Kind{
+val KIND_COUNT: usize            = 6;
+val KINDS:      [KIND_COUNT]Kind = [KIND_COUNT]Kind{
     Kind{name: "function", kind: ?symbol.FUNCTION},
     Kind{name: "object", kind: ?symbol.DATA},
     Kind{name: "notype", kind: ?symbol.NOTYPE},
     Kind{name: "tls_object", kind: ?symbol.TLS},
     Kind{name: "common", kind: ?symbol.COMMONS},
+    Kind{name: "gnu_indirect_function", kind: ?symbol.INDIRECT},
 };
 
 # the `.type` spelling of symbol kind `kind`, the first that names it, none when none does
 pub fun type_spelling(kind: *symbol.Kind) opt[str] {
     var i: usize = 0;
-    for (i < 5) {
+    for (i < KIND_COUNT) {
         if (KINDS[i].kind == kind) { ret opt[str].some{KINDS[i].name}; }
         i = i + 1;
     }
@@ -1144,8 +1169,8 @@ fun do_type(m: *model.Assembler, args: *model.Args) err[diagnostic.Diagnostic] {
     val w: model.Argument = args.items[1].value;
     if (!sel w.word) { ret err[diagnostic.Diagnostic].err{model.refuse(args, 1, UNKNOWN_TYPE)}; }
     var i: usize = 0;
-    for (i < 5) {
-        if (same(w.word, KINDS[i].name)) { ret failed(args, 1, model.declare_kind(m, res_symbol.ok, KINDS[i].kind)); }
+    for (i < KIND_COUNT) {
+        if (view_eq_str(w.word, KINDS[i].name)) { ret built(args, 1, model.declare_kind(m, res_symbol.ok, KINDS[i].kind)); }
         i = i + 1;
     }
     ret err[diagnostic.Diagnostic].err{model.refuse(args, 1, UNKNOWN_TYPE)};
@@ -1159,14 +1184,14 @@ fun do_size(m: *model.Assembler, args: *model.Args) err[diagnostic.Diagnostic] {
     var e: expr.Expr = v.expression;
     if (sel e.constant) {
         if (e.constant < 0) { ret err[diagnostic.Diagnostic].err{model.refuse(args, 1, NEGATIVE)}; }
-        ret failed(args, 1, model.declare_size(m, res_symbol.ok, build_state.Size.fixed{e.constant:~u64}));
+        ret built(args, 1, model.declare_size(m, res_symbol.ok, build_state.Size.fixed{e.constant:~u64}));
     }
     if (!sel e.difference) { ret err[diagnostic.Diagnostic].err{model.refuse(args, 1, model.NOT_CONSTANT)}; }
-    val err_bound: err[str] = model.bind(m, ?e, model.position(args, 1));
-    if (sel err_bound.err) { ret failed(args, 1, err_bound); }
+    val err_bound: err[build_refusal.Refusal] = model.bind(m, ?e, model.position(args, 1));
+    if (sel err_bound.err) { ret built(args, 1, err_bound); }
     if (!sel e.difference) { ret err[diagnostic.Diagnostic].err{model.refuse(args, 1, model.NOT_CONSTANT)}; }
     val d: build_state.Difference = build_state.Difference{plus: e.difference.plus, minus: e.difference.minus, addend: e.difference.addend};
-    ret failed(args, 1, model.declare_size(m, res_symbol.ok, build_state.Size.measured{d}));
+    ret built(args, 1, model.declare_size(m, res_symbol.ok, build_state.Size.measured{d}));
 }
 
 # each value of an integer data directive at the row's width, which the set states
@@ -1224,8 +1249,8 @@ fun leb(m: *model.Assembler, args: *model.Args, k: u32, how: fixup.Encoding) err
         ret built(args, k, build_emit.data(model.builder(m), ?bytes[0], len));
     }
     if (!sel e.difference) { ret err[diagnostic.Diagnostic].err{model.refuse(args, k, model.NOT_CONSTANT)}; }
-    val err_bound: err[str] = model.bind(m, ?e, model.position(args, k));
-    if (sel err_bound.err) { ret failed(args, k, err_bound); }
+    val err_bound: err[build_refusal.Refusal] = model.bind(m, ?e, model.position(args, k));
+    if (sel err_bound.err) { ret built(args, k, err_bound); }
     if (!sel e.difference) { ret err[diagnostic.Diagnostic].err{model.refuse(args, k, model.NOT_CONSTANT)}; }
     val d: build_state.Difference = build_state.Difference{plus: e.difference.plus, minus: e.difference.minus, addend: e.difference.addend};
     ret built(args, k, build_emit.deferred(model.builder(m), d, how, 0));
@@ -1247,7 +1272,7 @@ fun do_floats(m: *model.Assembler, args: *model.Args) err[diagnostic.Diagnostic]
     for (k < args.count) {
         val v: model.Argument = args.items[k].value;
         if (!sel v.float) { ret err[diagnostic.Diagnostic].err{model.refuse(args, k, model.NOT_A_NUMBER)}; }
-        val res_bits: res[u128, number.ParseError] = model.float_bits(v.float, opt_float_format.some);
+        val res_bits: res[u128, number.ParseError] = float.float_bits(v.float, opt_float_format.some);
         if (sel res_bits.err) { ret err[diagnostic.Diagnostic].err{model.refuse(args, k, model.NOT_A_NUMBER)}; }
         val err_done: err[diagnostic.Diagnostic] = built(args, k, build_emit.integer(model.builder(m), res_bits.ok::u64, args.directive.param::u8));
         if (sel err_done.err) { ret err_done; }
@@ -1379,9 +1404,10 @@ fun do_equate(m: *model.Assembler, args: *model.Args) err[diagnostic.Diagnostic]
     if (sel res_symbol.err) { ret err[diagnostic.Diagnostic].err{res_symbol.err}; }
     val v: model.Argument = args.items[1].value;
     if (!sel v.expression) { ret err[diagnostic.Diagnostic].err{model.refuse(args, 1, model.NOT_CONSTANT)}; }
-    ret failed(args, 0, model.equate(m, res_symbol.ok, v.expression, args.directive.param == 1, model.position(args, 1)));
+    ret built(args, 0, model.equate(m, res_symbol.ok, v.expression, args.directive.param == 1, model.position(args, 1)));
 }
 
+# the refusals of a relocation stated by itself
 pub val UNKNOWN_RELOCATION: str = "the object's format names no kind of this relocation for the architecture";
 pub val RELOCATION_PLACE:   str = "the relocation place is neither an offset nor a label plus one";
 pub val RELOCATION_TARGET:  str = "the relocation target is neither a label plus an addend nor a constant addend";
@@ -1394,8 +1420,8 @@ fun do_reloc(m: *model.Assembler, args: *model.Args) err[diagnostic.Diagnostic] 
     val place_at:  usize                                 = rd.at;
     var res_place: res[expr.Expr, diagnostic.Diagnostic] = expr.parse(rd, operand.NO_FIXUP);
     if (sel res_place.err) { ret err[diagnostic.Diagnostic].err{res_place.err}; }
-    val err_bound: err[str] = model.bind(m, ?res_place.ok, read.refuse(rd, "", place_at, 0).span.start);
-    if (sel err_bound.err) { ret err[diagnostic.Diagnostic].err{read.refuse(rd, err_bound.err, place_at, rd.at - place_at)}; }
+    val err_bound: err[build_refusal.Refusal] = model.bind(m, ?res_place.ok, read.refuse(rd, "", place_at, 0).span.start);
+    if (sel err_bound.err) { ret err[diagnostic.Diagnostic].err{model.carrying(read.refuse(rd, "", place_at, rd.at - place_at), err_bound.err)}; }
     var opt_label: opt[build_state.Label] = opt[build_state.Label].none{};
     var offset:    i64                    = 0;
     if (sel res_place.ok.constant) { offset = res_place.ok.constant; }
@@ -1423,8 +1449,8 @@ fun do_reloc(m: *model.Assembler, args: *model.Args) err[diagnostic.Diagnostic] 
         val aim_at:    usize                                 = rd.at;
         var res_aimed: res[expr.Expr, diagnostic.Diagnostic] = expr.parse(rd, operand.NO_FIXUP);
         if (sel res_aimed.err) { ret err[diagnostic.Diagnostic].err{res_aimed.err}; }
-        val err_named: err[str] = model.bind(m, ?res_aimed.ok, read.refuse(rd, "", aim_at, 0).span.start);
-        if (sel err_named.err) { ret err[diagnostic.Diagnostic].err{read.refuse(rd, err_named.err, aim_at, rd.at - aim_at)}; }
+        val err_named: err[build_refusal.Refusal] = model.bind(m, ?res_aimed.ok, read.refuse(rd, "", aim_at, 0).span.start);
+        if (sel err_named.err) { ret err[diagnostic.Diagnostic].err{model.carrying(read.refuse(rd, "", aim_at, rd.at - aim_at), err_named.err)}; }
         # a constant is the addend of a relocation that names nothing
         if (sel res_aimed.ok.constant) { addend = res_aimed.ok.constant; }
         or (sel res_aimed.ok.symbol) {
@@ -1437,7 +1463,7 @@ fun do_reloc(m: *model.Assembler, args: *model.Args) err[diagnostic.Diagnostic] 
     val err_rest: err[diagnostic.Diagnostic] = model.ended(rd);
     if (sel err_rest.err) { ret err_rest; }
     val err_stated: err[build_refusal.Refusal] = build_label.relocate(?m.b, build_state.Direct{at: opt_label, offset: offset:~u64, kind: opt_kind.some, target: opt_target, addend: addend});
-    if (sel err_stated.err) { ret err[diagnostic.Diagnostic].err{read.refuse(rd, err_stated.err.message, place_at, rd.at - place_at)}; }
+    if (sel err_stated.err) { ret err[diagnostic.Diagnostic].err{model.carrying(read.refuse(rd, "", place_at, rd.at - place_at), err_stated.err)}; }
     ret err[diagnostic.Diagnostic].ok{};
 }
 
@@ -1450,14 +1476,41 @@ fun natural(size: u64) u64 {
     ret a;
 }
 
-# `size` bytes at a boundary of `align` reserved for label `l` in `.bss`, the sections as they were after
+# label `l` declared of kind `kind`, unless a kind is already declared for it
+fun declare_unkinded(m: *model.Assembler, args: *model.Args, l: build_state.Label, kind: *symbol.Kind) err[diagnostic.Diagnostic] {
+    val opt_kind: opt[*symbol.Kind] = model.kind_declared(m, l);
+    if (sel opt_kind.some) { ret err[diagnostic.Diagnostic].ok{}; }
+    ret built(args, 0, model.declare_kind(m, l, kind));
+}
+
+# the boundary in bytes of common storage of `size` bytes: the third operand, read in the unit the dialect states for
+# the directive, or the natural alignment of the size when none is stated
+fun common_align(m: *model.Assembler, args: *model.Args, size: u64) res[u64, diagnostic.Diagnostic] {
+    val res_stated: res[u64, diagnostic.Diagnostic] = count(args, 2, natural(size)::i64);
+    if (sel res_stated.err) { ret res_stated; }
+
+    var unit: dialect.Unit = m.dialect.comm;
+    if (args.directive.param == 1) { unit = m.dialect.lcomm; }
+
+    var align: u64 = res_stated.ok;
+    if (args.count > 2 && sel unit.power) {
+        if (align > 63) { ret res[u64, diagnostic.Diagnostic].err{model.refuse(args, 2, build_refusal.BOUNDARY)}; }
+        align = 1u64 << align;
+    }
+    if (align == 0 || (align & (align - 1)) != 0) { ret res[u64, diagnostic.Diagnostic].err{model.refuse(args, 2, build_refusal.BOUNDARY)}; }
+    ret res[u64, diagnostic.Diagnostic].ok{align};
+}
+
+# `size` bytes at a boundary of `align` reserved for label `l`, a data object of that size, in the section the dialect
+# reserves local common storage in, the sections as they were after
 fun local_storage(m: *model.Assembler, args: *model.Args, l: build_state.Label, size: u64, align: u64) err[diagnostic.Diagnostic] {
     val b:            *build_state.Builder       = model.builder(m);
     val opt_was:      opt[build_state.Section]   = build_section.current(b);
     val bridging:     bool                       = model.bridging(m);
     val opt_previous: opt[build_state.Section]   = model.previous_of(m);
-    val name:         View                       = View{data: ".bss", len: 4};
-    val err_entered:  err[diagnostic.Diagnostic] = failed(args, 0, model.enter(m, name, conventional(model.naming(m), name), false, opt[u64].none{}));
+    val zeroed:       str                        = m.dialect.sections.zeroed;
+    val name:         View                       = str_view(zeroed);
+    val err_entered:  err[diagnostic.Diagnostic] = built(args, 0, model.enter(m, name, conventional(model.naming(m), m.dialect.sections, name), false, opt[u64].none{}));
     if (sel err_entered.err) { ret err_entered; }
     val err_built: err[diagnostic.Diagnostic] = built(args, 2, build_emit.align(b, build_state.Align{boundary: align, fill: opt[u8].none{}, max: opt[u64].none{}}));
     if (sel err_built.err) { ret err_built; }
@@ -1465,8 +1518,12 @@ fun local_storage(m: *model.Assembler, args: *model.Args, l: build_state.Label, 
     if (sel err_placed.err) { ret err_placed; }
     val err_zeros: err[diagnostic.Diagnostic] = built(args, 1, build_emit.zero(b, size));
     if (sel err_zeros.err) { ret err_zeros; }
+    val err_typed: err[diagnostic.Diagnostic] = declare_unkinded(m, args, l, ?symbol.DATA);
+    if (sel err_typed.err) { ret err_typed; }
+    val err_sized: err[diagnostic.Diagnostic] = built(args, 0, model.declare_size(m, l, build_state.Size.fixed{size}));
+    if (sel err_sized.err) { ret err_sized; }
     if (bridging) {
-        val err_again: err[diagnostic.Diagnostic] = failed(args, 0, model.enter_bridges(m));
+        val err_again: err[diagnostic.Diagnostic] = built(args, 0, model.enter_bridges(m));
         if (sel err_again.err) { ret err_again; }
     }
     or (sel opt_was.some) {
@@ -1477,29 +1534,25 @@ fun local_storage(m: *model.Assembler, args: *model.Args, l: build_state.Label, 
     ret err[diagnostic.Diagnostic].ok{};
 }
 
-# `.comm name, size[, align]`, common storage, or local storage in `.bss` for a name declared local, as `.lcomm`
+# `.comm name, size[, align]`, common storage, or local storage for a name declared local, as `.lcomm`
 # always is when the row's parameter is 1
 fun do_common(m: *model.Assembler, args: *model.Args) err[diagnostic.Diagnostic] {
     val res_symbol: res[build_state.Label, diagnostic.Diagnostic] = model.symbol(m, args, 0);
     if (sel res_symbol.err) { ret err[diagnostic.Diagnostic].err{res_symbol.err}; }
     val res_size: res[u64, diagnostic.Diagnostic] = count(args, 1, 0);
     if (sel res_size.err) { ret err[diagnostic.Diagnostic].err{res_size.err}; }
-    val res_align: res[u64, diagnostic.Diagnostic] = count(args, 2, natural(res_size.ok)::i64);
-    if (sel res_align.err)                                             { ret err[diagnostic.Diagnostic].err{res_align.err}; }
-    if (res_align.ok == 0 || (res_align.ok & (res_align.ok - 1)) != 0) { ret err[diagnostic.Diagnostic].err{model.refuse(args, 2, build_refusal.BOUNDARY)}; }
+    val res_align: res[u64, diagnostic.Diagnostic] = common_align(m, args, res_size.ok);
+    if (sel res_align.err) { ret err[diagnostic.Diagnostic].err{res_align.err}; }
     val opt_binding: opt[*symbol.Binding] = model.binding_of(m, res_symbol.ok);
     var local:       bool                 = args.directive.param == 1;
     if (sel opt_binding.some) { local = local || opt_binding.some == ?symbol.LOCAL; }
     if (local)                { ret local_storage(m, args, res_symbol.ok, res_size.ok, res_align.ok); }
     if (sel opt_binding.none) {
-        val err_declared: err[diagnostic.Diagnostic] = failed(args, 0, model.declare_binding(m, res_symbol.ok, ?symbol.GLOBAL));
+        val err_declared: err[diagnostic.Diagnostic] = built(args, 0, model.declare_binding(m, res_symbol.ok, ?symbol.GLOBAL));
         if (sel err_declared.err) { ret err_declared; }
     }
-    val opt_kind: opt[*symbol.Kind] = model.kind_declared(m, res_symbol.ok);
-    if (sel opt_kind.none) {
-        val err_typed: err[diagnostic.Diagnostic] = failed(args, 0, model.declare_kind(m, res_symbol.ok, ?symbol.DATA));
-        if (sel err_typed.err) { ret err_typed; }
-    }
+    val err_typed: err[diagnostic.Diagnostic] = declare_unkinded(m, args, res_symbol.ok, m.dialect.commons);
+    if (sel err_typed.err) { ret err_typed; }
     ret built(args, 0, build_label.common(model.builder(m), res_symbol.ok, res_size.ok, res_align.ok));
 }
 
@@ -1581,7 +1634,8 @@ val TYPED_ROWS: [2]model.Directive = [2]model.Directive{
     model.Directive{name: ".size", operands: VALUED, handler: do_size, param: 0},
 };
 
-pub val TYPED_LAYER: model.Layer = model.Layer{name: "typed", directives: model.Directives{at: ?TYPED_ROWS[0], len: 2}, context: nil, finish: model.finished};
+# the rows of a dialect that states a symbol's kind and size by `.type` and `.size`
+pub val TYPED_LAYER: model.Layer = model.Layer{name: "typed", directives: model.Directives{at: ?TYPED_ROWS[0], len: $length_of(TYPED_ROWS)}, context: nil, finish: model.finished};
 
 # the rows of a dialect that states a symbol's class and type in a definition, as coff's does
 val DEFINED_ROWS: [4]model.Directive = [4]model.Directive{
@@ -1591,7 +1645,8 @@ val DEFINED_ROWS: [4]model.Directive = [4]model.Directive{
     model.Directive{name: ".endef", operands: model.NO_ITEMS, handler: do_endef, param: 0},
 };
 
-pub val DEFINED_LAYER: model.Layer = model.Layer{name: "defined", directives: model.Directives{at: ?DEFINED_ROWS[0], len: 4}, context: nil, finish: defined};
+# the rows of a dialect that states them in a `.def` definition, checked closed when the assembly finishes
+pub val DEFINED_LAYER: model.Layer = model.Layer{name: "defined", directives: model.Directives{at: ?DEFINED_ROWS[0], len: $length_of(DEFINED_ROWS)}, context: nil, finish: defined};
 
 # the layer of the rows dialect `d` states a symbol's kind and size by, nil for one that states neither
 pub fun symbols(d: *dialect.Dialect) *model.Layer {
@@ -1658,11 +1713,11 @@ fun do_endef(m: *model.Assembler, args: *model.Args) err[diagnostic.Diagnostic] 
     if (sel d.class.some) {
         val opt_bound: opt[*symbol.Binding] = model.binding_of(m, d.label);
         if (d.class.some == COFF_STATIC) {
-            val err_local: err[diagnostic.Diagnostic] = failed(args, 0, model.declare_binding(m, d.label, ?symbol.LOCAL));
+            val err_local: err[diagnostic.Diagnostic] = built(args, 0, model.declare_binding(m, d.label, ?symbol.LOCAL));
             if (sel err_local.err) { ret err_local; }
         }
         or (sel opt_bound.none) {
-            val err_global: err[diagnostic.Diagnostic] = failed(args, 0, model.declare_binding(m, d.label, ?symbol.GLOBAL));
+            val err_global: err[diagnostic.Diagnostic] = built(args, 0, model.declare_binding(m, d.label, ?symbol.GLOBAL));
             if (sel err_global.err) { ret err_global; }
         }
         or (sel opt_bound.some) {
@@ -1670,7 +1725,7 @@ fun do_endef(m: *model.Assembler, args: *model.Args) err[diagnostic.Diagnostic] 
         }
     }
     if (sel d.type.some) {
-        if (d.type.some == COFF_FUNCTION) { ret failed(args, 0, model.declare_kind(m, d.label, ?symbol.FUNCTION)); }
+        if (d.type.some == COFF_FUNCTION) { ret built(args, 0, model.declare_kind(m, d.label, ?symbol.FUNCTION)); }
     }
     ret err[diagnostic.Diagnostic].ok{};
 }
@@ -1683,27 +1738,25 @@ fun defined(context: ptr, m: *model.Assembler) err[model.Refusal] {
 
 # the assembly started in the section the dialect starts in, as `.text` on elf and `__TEXT,__text` on mach-o, opened as its convention states when something is first written to it, a label is placed
 # in it or a directive names it, so a source whose first statement is a `.section` holds no empty starting section
-pub fun begin(m: *model.Assembler) err[str] {
+pub fun begin(m: *model.Assembler) err[build_refusal.Refusal] {
     val start: str              = m.dialect.sections.start;
-    val name:  View             = View{data: start, len: str_len(start)};
-    var spec:  build_state.Spec = conventional(model.naming(m), name);
+    val name:  View             = str_view(start);
+    var spec:  build_state.Spec = conventional(model.naming(m), m.dialect.sections, name);
     spec.name = opt[str].some{start};
-    val err_begun: err[build_refusal.Refusal] = build_section.begin(model.builder(m), spec);
-    if (sel err_begun.err) { ret err[str].err{err_begun.err.message}; }
-    ret err[str].ok{};
+    ret build_section.begin(model.builder(m), spec);
 }
 
-# the directive of the dialect's sections `d` that enters a nameless section of `kind`, `flags`, `disposition` and
-# entries of `entsize` by its key alone under the object format's naming `n`: the first that enters a section by a
-# name whose convention opens it so, none when none does. the section read back is named as the directive's row names
-# it
-pub fun kind_directive(n: *contract.Naming, d: *dialect.Sections, kind: *mink_section.Kind, flags: mink_section.Flags, disposition: *mink_section.Disposition, entsize: u64) opt[*dialect.Named] {
+# the directive of the dialect's sections `d` that enters a nameless section of `kind`, `flags` and entries of
+# `entsize` by its key alone under the object format's naming `n`: the first that enters a section by a name whose
+# convention opens it so, none when none does. the section read back is named as the directive's row names it, and
+# collected as the format collects one in no group, which the caller holds its own to
+pub fun kind_directive(n: *contract.Naming, d: *dialect.Sections, kind: *mink_section.Kind, flags: mink_section.Flags, entsize: u64) opt[*dialect.Named] {
     var i: u32 = 0;
     for (i < d.named.len) {
         val row: *dialect.Named = ?d.named.at[i];
         i = i + 1;
-        val c: build_state.Spec = conventional(n, View{data: row.name, len: str_len(row.name)});
-        if (c.kind == kind && c.flags == flags && c.disposition == disposition && c.entsize == entsize) { ret opt[*dialect.Named].some{row}; }
+        val c: build_state.Spec = conventional(n, d, str_view(row.name));
+        if (c.kind == kind && c.flags == flags && c.entsize == entsize) { ret opt[*dialect.Named].some{row}; }
     }
     ret opt[*dialect.Named].none{};
 }
@@ -1713,5 +1766,5 @@ pub fun kind_directive(n: *contract.Naming, d: *dialect.Sections, kind: *mink_se
 pub fun format_name(n: *contract.Naming, kind: *mink_section.Kind, entsize: u64) opt[View] {
     val res_name: res[str, fail.Fail] = n.name_of(mink_section.Key{kind: kind, entsize: entsize});
     if (sel res_name.err) { ret opt[View].none{}; }
-    ret opt[View].some{View{data: res_name.ok, len: str_len(res_name.ok)}};
+    ret opt[View].some{str_view(res_name.ok)};
 }

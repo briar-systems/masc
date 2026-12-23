@@ -1,0 +1,244 @@
+# the state the stages of the aarch64 mapping share while they read one instruction
+#
+# a stage that fails records its refusal in the mapper, which keeps the first, and goes on with an empty value, so a
+# caller tests `failed` before it relies on one. every list and text a stage makes is the mapper's allocator's.
+
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.StrError;
+use std.types.string.str;
+use std.types.string.str_equals;
+use std.types.string.str_join;
+use std.types.string.str_len;
+
+use A: std.allocator;
+use std.collections.vector;
+
+use json.lib.json;
+
+use gen.diag;
+use gen.isa.aarch64.instructions;
+use gen.isa.aarch64.mapped;
+use gen.isa.aarch64.operands;
+
+# the refusals the stages share
+pub val UNSTATED: str = "operand rule the operands topic does not state";
+pub val NO_FIELD: str = "operand is encoded in a field the encoding does not have";
+
+# a node of an instruction's template tree
+# ---
+# text:         literal text
+# hole:         an operand symbol, by its rule
+# optional:     text that may be left out, as `#`
+# alternatives: a choice whose branches hold operands, by its index in the mapper's alternatives
+pub tag Node: u8 {
+    text:         str;
+    hole:         u32;
+    optional:     str;
+    alternatives: u32;
+}
+
+# a choice whose branches hold operands
+# ---
+# rule:     the choice
+# branches: each branch's nodes
+# fact:     the topic's rows choice over its branches, nil for an optional group
+# parent:   the optional group it lies in, -1 for none
+pub rec Alternatives {
+    rule:     u32;
+    branches: vector.Vector[vector.Vector[Node]];
+    fact:     *operands.Fact;
+    parent:   i32;
+}
+
+# the instruction being mapped and what its stages have made of it
+# ---
+# alloc:   the allocator of everything the mapping makes
+# src:     what the mapping reads
+# ins:     the instruction, nil before the first
+# alts:    its choices whose branches hold operands, which its tree's nodes index
+# failed:  whether a stage has failed
+# failure: the refusal of the first that did
+# scope:   the fields a condition being read names, its node's, nil for the instruction's own
+# loose:   whether the instruction is an alias read as one, whose bits its base row's operands hold where none of its
+#          own do, and whose operands a derivation may read from the same bits
+# ties:    the fields an alias's preferred condition sets equal to others, nil for an instruction of its own
+# derived: whether an alias's derivation takes the tests of bits no operand of it holds
+# base:    the name of the instruction whose encodings an alias read as one spells, nil for an instruction of its own
+pub rec Mapper {
+    alloc:   *A.Allocator;
+    src:     *mapped.Sources;
+    ins:     *instructions.Instruction;
+    alts:    vector.Vector[Alternatives];
+    failed:  bool;
+    failure: diag.Refusal;
+    scope:   *vector.Vector[instructions.Bits];
+    loose:   bool;
+    ties:    *vector.Vector[mapped.Tie];
+    derived: bool;
+    base:    str;
+}
+
+# refusal `message` of `subject` recorded as the mapper's failure, under the instruction's name, unless it holds one
+pub fun fail(m: *Mapper, message: str, subject: str) {
+    if (m.failed) { ret; }
+    m.failed = true;
+    var s: str = subject;
+    if (m.ins != nil) {
+        val res_both: res[str, StrError] = str_join(m.alloc, m.ins.name, ": ", subject);
+        if (sel res_both.ok) { s = res_both.ok; }
+    }
+    if (subject == nil && m.ins != nil) { s = m.ins.name; }
+    m.failure = diag.refusal(instructions.INSTRUCTIONS, 0, message, s);
+}
+
+# the mapper failed for memory when the push `got` did not take its item
+pub fun pushed(m: *Mapper, got: res[usize, A.Error]) {
+    if (sel got.err) { fail(m, diag.MEMORY, nil); }
+}
+
+# `s` in lower case, owned
+pub fun lower(m: *Mapper, s: str) str {
+    val len:          usize             = str_len(s);
+    val res_allocate: res[*u8, A.Error] = A.allocate[u8](m.alloc, len + 1);
+    if (sel res_allocate.err) {
+        fail(m, diag.MEMORY, nil);
+        ret "";
+    }
+    var i: usize = 0;
+    for (i < len) {
+        var c: u8 = s[i];
+        if (c >= 'A' && c <= 'Z') { c = c + 32; }
+        res_allocate.ok[i] = c;
+        i                  = i + 1;
+    }
+    res_allocate.ok[len] = 0;
+    ret res_allocate.ok;
+}
+
+# `a` followed by `b`, owned, "" with the mapper failed when memory runs out
+pub fun join(m: *Mapper, a: str, b: str) str {
+    val res_str_join: res[str, StrError] = str_join(m.alloc, a, b);
+    if (sel res_str_join.err) {
+        fail(m, diag.MEMORY, nil);
+        ret "";
+    }
+    ret res_str_join.ok;
+}
+
+# where `ins` encodes the operand of symbol `display`, nil where it encodes none by it
+pub fun encoded(ins: *instructions.Instruction, display: str) *instructions.Encoded {
+    if (display == nil) { ret nil; }
+    var i: usize = 0;
+    for (i < ins.encoded.len) {
+        if (str_equals(ins.encoded.data[i].display, display)) { ret ?ins.encoded.data[i]; }
+        i = i + 1;
+    }
+    ret nil;
+}
+
+# member `key` of object `v`, nil where it has none
+pub fun at(v: *json.Value, key: str) *json.Value {
+    if (v == nil || json.value_kind(v) != json.OBJECT) { ret nil; }
+    val opt_value_find: opt[*json.Value] = json.value_find(v, key, str_len(key));
+    if (sel opt_value_find.none) { ret nil; }
+    ret opt_value_find.some;
+}
+
+# the text of string member `key` of `v`, owned, empty when it is absent
+pub fun string(m: *Mapper, v: *json.Value, key: str) str {
+    val s: *json.Value = at(v, key);
+    if (s == nil || json.value_kind(s) != json.STRING) { ret ""; }
+    # the string's bytes lie within the document unterminated, so they are copied by their length
+    var n:            usize             = 0;
+    val bytes:        *u8               = json.value_string(s, ?n);
+    val res_allocate: res[*u8, A.Error] = A.allocate[u8](m.alloc, n + 1);
+    if (sel res_allocate.err) {
+        fail(m, diag.MEMORY, nil);
+        ret "";
+    }
+    var i: usize = 0;
+    for (i < n) {
+        res_allocate.ok[i] = bytes[i];
+        i                  = i + 1;
+    }
+    res_allocate.ok[n] = 0;
+    ret res_allocate.ok;
+}
+
+# the numbers register `op`'s classes hold, the most any of them does, as x's 31 and xzr's 32
+pub fun class_total(m: *Mapper, op: *mapped.Operand) u32 {
+    var total: u32   = 0;
+    var i:     usize = 0;
+    for (i < op.classes.len) {
+        val c: u32 = m.src.registers.classes.data[op.classes.data[i]].count;
+        if (c > total) { total = c; }
+        i = i + 1;
+    }
+    ret total;
+}
+
+# operand `r`'s fact, refused when the topic states none
+pub fun fact(m: *Mapper, r: *instructions.Rule) *operands.Fact {
+    # a rule whose uses encode it in other fields is stated once per fields, as `T_SD@sz`
+    val e: *instructions.Encoded = encoded(m.ins, r.display);
+    if (e != nil && e.fields.len > 0) {
+        var key: str   = join(m, r.id, "@");
+        var i:   usize = 0;
+        for (i < e.fields.len) {
+            if (i > 0) { key = join(m, key, ":"); }
+            key = join(m, key, e.fields.data[i]);
+            i   = i + 1;
+        }
+        val opt_keyed: opt[*operands.Fact] = operands.of(m.src.operands, key);
+        if (sel opt_keyed.some) { ret opt_keyed.some; }
+    }
+    val opt_operands_of: opt[*operands.Fact] = operands.of(m.src.operands, r.id);
+    if (sel opt_operands_of.none) {
+        fail(m, UNSTATED, r.id);
+        ret nil;
+    }
+    ret opt_operands_of.some;
+}
+
+# whether `v` holds `x`
+pub fun holds_u32(v: *vector.Vector[u32], x: u32) bool {
+    var i: usize = 0;
+    for (i < v.len) {
+        if (v.data[i] == x) { ret true; }
+        i = i + 1;
+    }
+    ret false;
+}
+
+# `n` in decimal, owned
+pub fun digits(m: *Mapper, n: u32) str {
+    var buf: [12]u8;
+    var len: usize = 0;
+    var v:   u32   = n;
+    if (v == 0) {
+        buf[0] = '0';
+        len    = 1;
+    }
+    for (v > 0) {
+        buf[len] = '0' + (v % 10)::u8;
+        len      = len + 1;
+        v        = v / 10;
+    }
+    val res_allocate: res[*u8, A.Error] = A.allocate[u8](m.alloc, len + 1);
+    if (sel res_allocate.err) {
+        fail(m, diag.MEMORY, nil);
+        ret "";
+    }
+    var i: usize = 0;
+    for (i < len) {
+        res_allocate.ok[i] = buf[len - 1 - i];
+        i                  = i + 1;
+    }
+    res_allocate.ok[len] = 0;
+    ret res_allocate.ok;
+}

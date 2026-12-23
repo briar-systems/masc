@@ -32,8 +32,10 @@ A line comment runs from the set's marker to the end of the line:
 | wasm    | `;;`         |
 | SPIR-V  | `;`          |
 
-On the machine sets a comment may also run from `/*` to `*/`, across lines.
-A comment that is not closed is refused.
+On the machine sets a comment may also run from `/*` to `*/`, across lines. It
+is blank wherever it stands, so inside a statement it ends nothing:
+`mov rax, /* one */ 1` is one instruction, and a statement whose block comment
+spans lines goes on after it. A comment that is not closed is refused.
 
 ## Names
 
@@ -52,6 +54,9 @@ AArch64, `L` on Mach-O and on COFF for 32-bit x86. Labels the assembler and
 the disassembler make with no name use the stem `.Ltmp` or `Ltmp` with a
 number after it.
 
+A `.type` or `.size` of a private name is kept, and a symbol the object keeps
+for the name, as for one a relocation names into a merged section, carries it.
+
 ## Numbers, characters and strings
 
 A number is decimal, hexadecimal after `0x`, binary after `0b`, octal after
@@ -68,6 +73,7 @@ before any other byte is that byte. A string takes the same escapes and also
 An operand or datum may be an expression of terms joined by binary operators,
 with unary `-`, `+`, `~` and `!` and parentheses. A term is a number, a
 character, a name, a numbered label reference or a relocation specifier.
+A term nests in at most 256 unary operators and parentheses.
 
 | precedence | operators                                    |
 |------------|----------------------------------------------|
@@ -104,18 +110,29 @@ directive binds it otherwise:
 | `.local name`                  | bind locally (ELF)                              |
 | `.unique name`                 | bind as the one definition in the process (ELF `STB_GNU_UNIQUE`) |
 | `.hidden`, `.internal`, `.protected` | set the visibility                        |
-| `.type name, @kind`            | the kind, `@function` or `@object` (ELF). `%` may stand for `@` |
+| `.type name, @kind`            | the kind, as `@function`, `@object` or `@gnu_indirect_function` (ELF). `%` may stand for `@` |
 | `.size name, expr`             | the size (ELF)                                  |
 | `.def name`, `.scl n`, `.type n`, `.endef` | a COFF symbol's class and type      |
 | `.set name, expr`, `.equ name, expr` | equate a name to a value or symbol        |
 | `.comm name, size, align`      | common storage                                  |
-| `.lcomm name, size, align`     | local storage in `.bss`                          |
+| `.lcomm name, size, align`     | local storage in the zeroed section `.bss` enters |
 | `.weak_anti_dep name`          | a weak external searched as an anti-dependency (COFF), its fallback the name's `.set` |
+
+The third operand of `.comm` and `.lcomm` states the alignment, and the
+format says what it counts. On ELF it is the boundary in bytes, so `16` aligns
+to 16 bytes. On Mach-O it is the power of two of the boundary, so `4` aligns to
+16 bytes. On COFF `.comm` takes a power of two and `.lcomm` takes bytes. With
+none stated the storage is aligned to the largest power of two not above its
+size, at most 16 bytes. Local storage is a data object of its stated size.
 
 COFF reads `.scl` 2 (external) and 3 (static) and `.type` 32 (function) and 0
 (none). Mach-O holds no symbol kind or size, so its text states neither.
 
 A symbol named in an operand and defined nowhere becomes an undefined global.
+The one exception is the name of the section the format writes the line table
+to, `.debug_line` on ELF, in a source that states `.loc` lines. It names the
+start of the table those lines make, as `.long .debug_line` in a DWARF unit
+names its table, unless the source declares the name itself.
 
 ## Data, fill and alignment
 
@@ -182,7 +199,9 @@ returns to the section before the current one.
   flag with a signature and `comdat` puts the section in a comdat group, and
   an `o` flag with the name of a section orders it after that one. `unique,
   N` opens a section apart from the others of its name. A group that is no
-  comdat group is refused.
+  comdat group is refused. The types are `progbits`, `nobits`, `note`,
+  `init_array`, `fini_array` and `preinit_array`, and `0x6ffffff4` for the
+  stack trace records of SHT_GNU_SFRAME.
 - Mach-O: the name as `segment,section`, then `type, attribute+attribute`.
   The types are the S_ section types spelled in lower case, as `regular`,
   `zerofill` or `cstring_literals`, and the attributes read are
@@ -192,7 +211,8 @@ returns to the section before the current one.
   writable, `r` read only, `D` dropped by the link and `n` removed by the
   link, a section no image loads. The selections are
   `discard`, `one_only`, `same_size`, `same_contents`, `largest` and
-  `associative`.
+  `associative`. A link drops a section under a selection that nothing
+  reaches, and always keeps one with none, `.text` among them.
 
 ```
     .section .rodata, "a", @progbits
@@ -246,6 +266,8 @@ records, which the format writes, as ELF's `.eh_frame`: `.cfi_startproc`,
 `.cfi_undefined`, `.cfi_same_value`, `.cfi_remember_state`,
 `.cfi_restore_state`, `.cfi_return_column`, `.cfi_signal_frame`,
 `.cfi_escape`, `.cfi_personality`, `.cfi_lsda` and `.cfi_sections`.
+`.cfi_negate_ra_state` flips whether the return address is signed, which only
+AArch64's frames state, and any other architecture refuses it.
 
 ```
 framed:
@@ -290,8 +312,8 @@ writes from the frame.
 
 `.file` and `.loc` state line records. A file of the table is numbered from
 0, each directly after the last, as `.file 0 "/src" "p.c"`, and `.loc 0 3 0`
-attaches line 3 of it to the next instruction. `.file "name"` with no number
-names the source file the object is of.
+attaches line 3 of it to the next instruction or data, past any alignment
+between. `.file "name"` with no number names the source file the object is of.
 
 ## Relocations
 

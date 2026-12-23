@@ -95,7 +95,12 @@ only a store of no secret to bytes the walk places exactly, off one
 register's value at an offset and of a length it knows, makes those bytes
 public again, since a store the walk cannot place exactly may miss the
 secret it would overwrite, and a later secret stored where it may alias
-them takes them back. a global's bytes stay as its seed says. data the program never writes, as a
+them takes them back. a store that may leave any of its bytes as they were
+(`operand.KEEP`), as an opmasked, a predicated or a string store, or a
+store-exclusive or `sc` that may fail, only ever adds secrecy: it makes no
+byte public, counts none as written and leaves a slot no value a later load
+takes. the walk does not follow the status a store-exclusive writes, so a
+retried one that stores a public value over a secret leaves the slot secret. a global's bytes stay as its seed says. data the program never writes, as a
 constant pool's (`Site.constant`), holds only what a seed of its own symbol
 says, whatever any store or call does, and a symbol's got slot, which the
 loader fills before the code runs and no store of the code reaches, holds
@@ -257,6 +262,15 @@ and everything the callee may write secret after the call. its arguments
 and reads join and refuse as any model's. the claim is the producer's, of
 the same proof as acceptance, a callee checked constant time against that
 obligation, and the walk does not check it.
+a supervisor's entry, as a system call or a hypercall, is a callee with no
+model that reads the registers the set states for it (`set.Arch.gates`), so
+a secret in any of them is refused, worded `ct.UNCHECKED`. neither it nor a
+call preserves a configuration state the set says a callee may change, as
+risc-v's `vl` and `vtype`, which the walk then does not know.
+a jump that may leave the function with no model, conditional or not, and a
+machine set's last instruction that runs on past the code are refused in the
+same words when anything is secret, since the walk cannot tell which registers
+they hand on. a call that ends the code is taken never to return.
 a tail call ends its path, its target not followed as no call's is, once
 what chooses its callee is checked as any transfer's target is. it is a jump
 whose row states a function as its target, as wasm return_call, or past the

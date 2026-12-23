@@ -10,7 +10,10 @@ or `rv64gc`, a profile, as `rva23u64`, or a psABI level, as `x86-64-v3`.
 Execution state is kept apart from extensions as axes: the x86 code width
 and `doitm`, the RISC-V width and base, and AArch64's streaming mode, `dit`
 and `nep`. A selection never names an axis value that code switches. Code
-switches those itself, as `.code32` does.
+switches those itself, as `.code32` does. AArch64's `smstart sm` and
+`smstop sm` switch streaming mode for the statements after them, in the order
+the source is written, and `.streaming` and `.nonstreaming` state it for code
+control reaches otherwise, as a function entered in streaming mode.
 
 ## How each set spells a selection
 
@@ -30,6 +33,11 @@ every feature the version makes mandatory, so `armv8-a` admits no
 floating-point instruction and `armv8-a+fp+simd` does. A feature's revision
 is not enforced, so `+sve` is admitted at `armv8-a`. A RISC-V isa string is
 read and spelled in the canonical order of the isa naming grammar.
+
+Removing an extension, by `no<ext>` or `-name`, takes it and every extension
+that implies it. An extension that two others bring only together is taken
+with whichever brought it. One that was named stays, so `+sve2p1+sme+nosme`
+keeps SVE2p1.
 
 An unknown name is refused, and the refusal lists every name the set takes:
 

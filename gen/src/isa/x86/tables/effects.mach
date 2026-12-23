@@ -1,0 +1,436 @@
+# the effect of an x86 row, from XED's flags and suppressed operands
+#
+# it states the flags tested, modified, set, cleared or left undefined, the stack pointer and the push or pop of the
+# stack, the instruction pointer of a branch, and the transfer of its category.
+
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_equals;
+use std.types.string.str_len;
+
+use A: std.allocator;
+use std.collections.vector;
+
+use masc.core.effect;
+use masc.core.field;
+use masc.core.operand;
+use x86_opcode: masc.isa.x86.opcode;
+
+use gen.control;
+use gen.diag;
+use gen.emit;
+use gen.isa.x86.forms;
+use gen.isa.x86.rows;
+use gen.isa.x86.tables.emission;
+use gen.isa.x86.tables.emitted;
+use gen.isa.x86.tables.pools;
+use xed_instruction: gen.isa.x86.xed.instruction;
+use gen_order:       gen.order;
+use gen.relation;
+
+# the refusals of the emission
+pub val NO_SPELL: str = "XED flag action is not one the effect reads";
+pub val NO_STACK: str = "the code width's stack pointer is no row of masc's x86 register file";
+pub val NO_FLAG:  str = "XED flag names no flag row of masc's x86 register file";
+pub val NO_COUNT: str = "string row under a repeat prefix reads no rcx no operand names";
+
+# the registers read and written as an effect.Touched, NO_TOUCHED for none of either
+fun touched(p: *pools.Pools, a: *A.Allocator, in: *emission.Input, read: *vector.Vector[u32], written: *vector.Vector[u32]) emit.Value {
+    if (read.len == 0 && written.len == 0) { ret emitted.name("effect.NO_TOUCHED"); }
+    val r: *emit.Record = emit.record(p.f, "effect.Touched");
+    emit.member(p.f, r, "read", pools.set_value(p, a, in, read));
+    emit.member(p.f, r, "written", pools.set_value(p, a, in, written));
+    ret emitted.rec_value(r);
+}
+
+# `rows` and every fixed tuple each of whose members it holds, as cmpxchg16b's read rdx:rax and rcx:rbx, so a set names a
+# pair an instruction touches whole as it names its halves
+fun tupled(in: *emission.Input, rows: *vector.Vector[u32]) {
+    var i: usize = 0;
+    for (i < in.named.len) {
+        val n: *forms.Named = ?in.named.data[i];
+        if (n.fixed && n.members.len > 0) {
+            var all: bool  = true;
+            var k:   usize = 0;
+            for (k < n.members.len && all) {
+                all = emission.held(rows, n.members.data[k]);
+                k   = k + 1;
+            }
+            if (all) { add_row(rows, n.row); }
+        }
+        i = i + 1;
+    }
+}
+
+# `row` appended to `v` when `v` does not hold it
+fun add_row(v: *vector.Vector[u32], row: u32) {
+    if (!emission.held(v, row)) { vector.push[u32](v, row); }
+}
+
+# the stack pointer of code of mode `mode`: sp, esp or rsp, the general register of the width's own address size,
+# number 4
+fun stack_pointer(in: *emission.Input, mode: u8) res[*forms.Named, diag.Refusal] {
+    val res_cls: res[*forms.Named, diag.Refusal] = forms.address_class(in.reader, mode, 0);
+    if (sel res_cls.err) { ret res_cls; }
+    var i: usize = 0;
+    for (i < in.named.len) {
+        val n: *forms.Named = ?in.named.data[i];
+        if (str_equals(n.class, res_cls.ok.class) && n.number == 4) { ret res[*forms.Named, diag.Refusal].ok{n}; }
+        i = i + 1;
+    }
+    ret res[*forms.Named, diag.Refusal].err{diag.refusal(nil, 0, NO_STACK, res_cls.ok.class)};
+}
+
+# the row of XED's flag `flag`: an rflags flag by its name, or the x87 condition code fcN, which is fsw's cN (XED
+# datafiles/xed-flags.txt, Intel SDM 325462-093US Vol. 1 8.1.3)
+fun flag_row(f: *emit.File, in: *emission.Input, flag: str) opt[*forms.Named] {
+    if (str_len(flag) == 3 && flag[0] == 'f' && flag[1] == 'c') { ret forms.named(in.reader, emit.concat(f, "fsw.c", ?flag[2])); }
+    ret forms.named(in.reader, emit.concat(f, "RFLAGS.", flag));
+}
+
+# the flag rows XED's flags of `ins` read, write and leave undefined, and the ones some operand values keep: a list
+# under MAY, and one of the counts no immediate of 1 gives, IMMx, which a count of 0 is, a shift by which affects no
+# flag (Intel SDM 325462-093US Vol. 2B SAL/SAR/SHL/SHR, RCL/RCR/ROL/ROR). the lists of one instruction under IMM0, IMM1,
+# IMMx, REP and NOREP are the effects of some operand values each, so a flag one writes and another leaves undefined is
+# in both. pop and ah write a flag from the stack and from ah
+fun flags_of(p: *pools.Pools, a: *A.Allocator, in: *emission.Input, ins: *xed_instruction.Instruction) res[emit.Value, diag.Refusal] {
+    var read:      vector.Vector[u32] = vector.init[u32](a);
+    var written:   vector.Vector[u32] = vector.init[u32](a);
+    var undefined: vector.Vector[u32] = vector.init[u32](a);
+    var kept:      vector.Vector[u32] = vector.init[u32](a);
+
+    var i: usize = 0;
+    for (i < ins.flags.len) {
+        val list: *xed_instruction.Flags = ?ins.flags.data[i];
+        val q:    str                    = list.qualifier;
+        if (q != nil && !str_equals(q, "IMM0") && !str_equals(q, "IMM1") && !str_equals(q, "IMMx") && !str_equals(q, "REP") && !str_equals(q, "NOREP")) { ret res[emit.Value, diag.Refusal].err{diag.refusal(ins.line.file, ins.line.number, NO_SPELL, q)}; }
+        val may: bool  = str_equals(list.semantics, "MAY") || (q != nil && str_equals(q, "IMMx"));
+        var k:   usize = 0;
+        for (k < list.actions.len) {
+            val act:          *xed_instruction.FlagAction = ?list.actions.data[k];
+            val opt_flag_row: opt[*forms.Named]           = flag_row(p.f, in, act.flag);
+            if (sel opt_flag_row.none) { ret res[emit.Value, diag.Refusal].err{diag.refusal(ins.line.file, ins.line.number, NO_FLAG, act.flag)}; }
+            val row: u32 = opt_flag_row.some.row;
+            val how: str = act.action;
+            if (str_equals(how, "tst"))                                                                                                    { add_row(?read, row); }
+            or (str_equals(how, "mod") || str_equals(how, "0") || str_equals(how, "1") || str_equals(how, "pop") || str_equals(how, "ah")) { add_row(?written, row); }
+            or (str_equals(how, "u"))                                                                                                      { add_row(?undefined, row); }
+            or                                                                                                                             { ret res[emit.Value, diag.Refusal].err{diag.refusal(ins.line.file, ins.line.number, NO_SPELL, how)}; }
+            if (may && !str_equals(how, "tst"))                                                                                            { add_row(?kept, row); }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+
+    val r: *emit.Record = emit.record(p.f, "effect.Flags");
+    emit.member(p.f, r, "read", pools.set_value(p, a, in, ?read));
+    emit.member(p.f, r, "written", pools.set_value(p, a, in, ?written));
+    emit.member(p.f, r, "undefined", pools.set_value(p, a, in, ?undefined));
+    emit.member(p.f, r, "kept", pools.set_value(p, a, in, ?kept));
+    ret res[emit.Value, diag.Refusal].ok{emitted.rec_value(r)};
+}
+
+# the transfer of `r` by its category: a conditional branch jumps or falls through, a call and an unconditional branch go
+# to the target an operand holds, relative, a far pointer or in a register or memory, or to none an operand holds, and
+# a return to the address its caller left, and a trap as the effects topic states it
+fun control_of(p: *pools.Pools, r: *rows.Row) emit.Value {
+    val f:        *emit.File   = p.f;
+    val c:        *emit.Record = emit.record(f, "effect.Control");
+    val cat:      str          = r.ins.category;
+    var transfer: str          = "effect.NONE";
+    var target:   str          = "effect.UNTARGETED";
+    var cond:     bool         = false;
+    var op:       u8           = 0xFF;
+
+    if (str_equals(cat, "COND_BR") || str_equals(cat, "UNCOND_BR") || str_equals(cat, "CALL")) {
+        transfer = "effect.JUMP";
+        if (str_equals(cat, "CALL")) { transfer = "effect.CALL"; }
+        cond = str_equals(cat, "COND_BR");
+        op   = emission.operand_of(r, forms.RELATIVE);
+        if (op == 0xFF) { op = emission.operand_of(r, forms.POINTER); }
+        if (op != 0xFF) { target = "effect.DIRECT"; }
+        # a register or memory operand holds the target of an indirect one, and a branch of neither goes where the
+        # processor keeps, as xend's to its transaction's fallback
+        or (r.form.operands.len > 0 && (r.form.operands.data[0].what == forms.REGISTER || r.form.operands.data[0].what == forms.MEMORY)) {
+            target = "effect.INDIRECT";
+            op     = 0;
+        }
+    }
+    or (str_equals(cat, "RET")) { transfer = "effect.RETURN"; }
+    or (r.trap != effect.NONE) {
+        transfer = control.constant(r.trap);
+        cond     = !r.taken;
+    }
+
+    emit.member(f, c, "transfer", emitted.name(transfer));
+    emit.member(f, c, "target", emitted.name(target));
+    if (cond) { emit.member(f, c, "conditional", emitted.name("true")); }
+    or        { emit.member(f, c, "conditional", emitted.name("false")); }
+    emit.member(f, c, "operand", emitted.index(op));
+    emit.member(f, c, "rules", emitted.name("effect.NO_RULES"));
+    ret emitted.rec_value(c);
+}
+
+# an access no memory operand names, of elements of `bits` bits: at the register at row `base` plus `offset` bytes, or
+# at the register operand `op` holds when base is effect.NO_ROW, plus the register at row `index` times `scale` where
+# index is not effect.NO_ROW, governed by operand `governor`, of the elements the register at row `count` decides, one
+# where count is effect.NO_ROW
+fun implied_access(f: *emit.File, mode: operand.Role, op: u8, base: u32, offset: i32, bits: u16, governor: u8, count: u32, index: u32, scale: u8) emit.Value {
+    ret formed_access(f, mode, op, operand.NO_POSITIONS, base, offset, bits, governor, count, index, scale);
+}
+
+# an access as `implied_access` states one, its address formed by the register operands `forming` too, or the access of
+# memory operand `op`, of role NONE, that they move
+fun formed_access(f: *emit.File, mode: operand.Role, op: u8, forming: operand.Positions, base: u32, offset: i32, bits: u16, governor: u8, count: u32, index: u32, scale: u8) emit.Value {
+    val w: *emit.Record = emit.record(f, "effect.Width");
+    val q: *emit.Record = emit.record(f, "quantity.Scaled");
+    emit.member(f, q, "fixed", emitted.number(bits::i64));
+    emit.member(f, q, "per", emitted.number(0));
+    emit.member(f, q, "scale", emitted.number(0));
+    emit.member(f, w, "element", emitted.rec_value(q));
+    if (count == effect.NO_ROW) { emit.member(f, w, "count", emitted.bare(f, "effect.Count.one")); }
+    or                          { emit.member(f, w, "count", emitted.variant(f, "effect.Count.register", emitted.number(count::i64))); }
+
+    val x: *emit.Record = emit.record(f, "effect.Access");
+    emit.member(f, x, "role", emitted.role(mode));
+    if (op == field.NO_OPERAND) { emit.member(f, x, "operand", emitted.name("field.NO_OPERAND")); }
+    or                          { emit.member(f, x, "operand", emitted.number(op::i64)); }
+    if (base == effect.NO_ROW)  { emit.member(f, x, "base", emitted.name("effect.NO_ROW")); }
+    or                          { emit.member(f, x, "base", emitted.number(base::i64)); }
+    emit.member(f, x, "forming", emit.Value.hex{forming::u64});
+    if (offset != 0) { emit.member(f, x, "offset", emitted.number(offset::i64)); }
+    emit.member(f, x, "width", emitted.rec_value(w));
+    if (governor == field.NO_OPERAND) { emit.member(f, x, "governor", emitted.name("field.NO_OPERAND")); }
+    or                                { emit.member(f, x, "governor", emitted.number(governor::i64)); }
+    if (index != effect.NO_ROW) {
+        val ix: *emit.Record = emit.record(f, "effect.Indexed");
+        emit.member(f, ix, "at", emitted.number(index::i64));
+        emit.member(f, ix, "scale", emitted.number(scale::i64));
+        emit.member(f, x, "index", emitted.variant(f, "effect.Index.register", emitted.rec_value(ix)));
+    }
+    ret emitted.rec_value(x);
+}
+
+# the number of rcx, the count a repeat prefix repeats a string instruction by, as cx, ecx or rcx by its address size
+# (Intel SDM 325462-093US Vol 2B REP/REPE/REPZ/REPNE/REPNZ)
+val COUNT_REGISTER: u32 = 1;
+
+# whether `r` repeats under a repeat prefix it needs, as rep movsb: the repeat prefix key it admits is f2 or f3 and never
+# none
+fun repeated(r: *rows.Row) bool {
+    ret r.reading.reps != 0 && (r.reading.reps & rows.REP_NONE) == 0;
+}
+
+# the general register numbered `number` of the address size of `r`, as rdi of a 64-bit string row, at its first width
+fun address_named(in: *emission.Input, r: *rows.Row, number: u32) res[*forms.Named, diag.Refusal] {
+    val mode: u8 = rows.first_mode(r.modes);
+    var asz:  u8 = 0;
+    if (r.address != x86_opcode.NO_ADDRESS && x86_opcode.address_of(forms.width_of(mode), false) != r.address) { asz = 1; }
+    ret forms.address_register(in.reader, mode, asz, number);
+}
+
+# whether the register at row `row` is the stack pointer of code of some width, which an implied write changes by no
+# delta, as leave's of rsp and sysenter's
+fun stack_row(in: *emission.Input, row: u32) bool {
+    var mode: u8 = 0;
+    for (mode < 3) {
+        val res_stack_pointer: res[*forms.Named, diag.Refusal] = stack_pointer(in, mode);
+        if (sel res_stack_pointer.ok) {
+            if (res_stack_pointer.ok.row == row) { ret true; }
+        }
+        mode = mode + 1;
+    }
+    ret false;
+}
+
+# the index in EFFECTS of `r`'s effect
+pub fun effect_of(p: *pools.Pools, a: *A.Allocator, in: *emission.Input, r: *rows.Row) res[u32, diag.Refusal] {
+    val f:       *emit.File                = p.f;
+    var read:    vector.Vector[u32]        = vector.init[u32](a);
+    var written: vector.Vector[u32]        = vector.init[u32](a);
+    var access:  vector.Vector[emit.Value] = vector.init[emit.Value](a);
+    var delta:   i32                       = 0;
+    var stacked: bool                      = false;
+    var opaque:  bool                      = false;
+    var i:       usize                     = 0;
+
+    # what the row touches that no operand names
+    for (i < r.form.implied.len) {
+        val m: *forms.Implied = ?r.form.implied.data[i];
+        if (m.what == forms.STACK) {
+            val res_stack_pointer: res[*forms.Named, diag.Refusal] = stack_pointer(in, rows.first_mode(r.modes));
+            if (sel res_stack_pointer.err) { ret res[u32, diag.Refusal].err{res_stack_pointer.err}; }
+            stacked = true;
+            # a push stores below the stack pointer it lowers and a pop loads at the one it raises, each from where
+            # the row's earlier pushes and pops left it (Intel SDM 325462-093US Vol 2B PUSH, POP)
+            val bytes: i32          = (m.width / 8)::i32;
+            var at:    i32          = delta;
+            var role:  operand.Role = operand.READ;
+            if (m.push) {
+                delta = delta - bytes;
+                at    = delta;
+                role  = operand.WRITE;
+            }
+            or { delta = delta + bytes; }
+            vector.push[emit.Value](?access, implied_access(f, role, field.NO_OPERAND, res_stack_pointer.ok.row, at, m.width, field.NO_OPERAND, effect.NO_ROW, effect.NO_ROW, 0));
+            add_row(?read, res_stack_pointer.ok.row);
+            add_row(?written, res_stack_pointer.ok.row);
+        }
+        or (m.what == forms.ACCESS) {
+            var base:  u32 = effect.NO_ROW;
+            var index: u32 = effect.NO_ROW;
+            if (m.register != nil) { base = m.register.row; }
+            if (m.index != nil) {
+                index = m.index.row;
+                add_row(?read, index);
+            }
+            # the effects topic's count states the register that decides the elements, as rcx of rep xcryptecb
+            val count: u32 = rows.general_read(r, r.counter);
+            vector.push[emit.Value](?access, implied_access(f, m.role, m.operand, base, 0, m.width, m.governor, count, index, m.scale));
+        }
+        or {
+            if ((m.role & operand.READ) != 0) { add_row(?read, m.register.row); }
+            if ((m.role & operand.WRITE) != 0) {
+                add_row(?written, m.register.row);
+                if (stack_row(in, m.register.row)) { opaque = true; }
+            }
+        }
+        i = i + 1;
+    }
+
+    # a string operand's memory is at its base register, an element of it without a repeat prefix and the elements rcx
+    # decides under one (Intel SDM 325462-093US Vol 2B REP/REPE/REPZ/REPNE/REPNZ)
+    var count: u32 = effect.NO_ROW;
+    if (repeated(r)) { count = rows.general_read(r, COUNT_REGISTER); }
+    i = 0;
+    for (i < r.form.operands.len) {
+        val o: *forms.Operand = ?r.form.operands.data[i];
+        if (o.what == forms.STRING) {
+            val res_base: res[*forms.Named, diag.Refusal] = address_named(in, r, emission.only(o.numbers));
+            if (sel res_base.err)                      { ret res[u32, diag.Refusal].err{res_base.err}; }
+            if (repeated(r) && count == effect.NO_ROW) { ret res[u32, diag.Refusal].err{diag.refusal(r.ins.line.file, r.ins.line.number, NO_COUNT, r.key)}; }
+            vector.push[emit.Value](?access, implied_access(f, o.role, field.NO_OPERAND, res_base.ok.row, 0, o.width, field.NO_OPERAND, count, effect.NO_ROW, 0));
+            # the instruction advances its base past the elements it moved (Intel SDM 325462-093US Vol 2B STOS, MOVS)
+            add_row(?read, res_base.ok.row);
+            add_row(?written, res_base.ok.row);
+        }
+        i = i + 1;
+    }
+
+    # a memory operand states its own access unless a register moves it, as the bit offset of bts does (the effects topic)
+    if (r.forming != operand.NO_POSITIONS) {
+        val at: u8 = emission.operand_of(r, forms.MEMORY);
+        vector.push[emit.Value](?access, formed_access(f, operand.NONE, at, r.forming, effect.NO_ROW, 0, r.form.operands.data[at].width, field.NO_OPERAND, effect.NO_ROW, effect.NO_ROW, 0));
+    }
+
+    tupled(in, ?read);
+    tupled(in, ?written);
+
+    val implicit: *emit.Record = emit.record(f, "effect.Ruled");
+    val own:      emit.Value   = touched(p, a, in, ?read, ?written);
+    emit.member(f, implicit, "otherwise", own);
+    emit.member(f, implicit, "rules", emitted.name("effect.NO_REGISTER_RULES"));
+    emit.member(f, implicit, "may", own);
+    emit.member(f, implicit, "must", own);
+    val res_flags: res[emit.Value, diag.Refusal] = flags_of(p, a, in, r.ins);
+    if (sel res_flags.err) { ret res[u32, diag.Refusal].err{res_flags.err}; }
+
+    var mem: emit.Value = emitted.name("effect.NO_ACCESSES");
+    if (access.len > 0) { mem = emit.span(f, "effect.Accesses", "ACCESSES", emit.pooled(f, ?p.access, access.data, access.len::u32), access.len::u32); }
+
+    var stack: emit.Value = emitted.bare(f, "effect.Stack.none");
+    if (opaque || r.opaque) { stack = emitted.bare(f, "effect.Stack.opaque"); }
+    or (stacked) {
+        val d: *emit.Record = emit.record(f, "effect.Delta");
+        emit.member(f, d, "bytes", emitted.number(delta::i64));
+        # a return releases its immediate's bytes more (Intel SDM 325462-093US Vol 2A RET)
+        if (str_equals(r.ins.category, "RET")) { emit.member(f, d, "operand", emitted.index(emission.operand_of(r, forms.IMM))); }
+        or                                     { emit.member(f, d, "operand", emitted.name("field.NO_OPERAND")); }
+        stack = emitted.variant(f, "effect.Stack.delta", emitted.rec_value(d));
+    }
+
+    # the operands fixed to one register
+    var fixeds: vector.Vector[emit.Value] = vector.init[emit.Value](a);
+    i = 0;
+    for (i < r.form.operands.len) {
+        val o: *forms.Operand = ?r.form.operands.data[i];
+        if (o.what == forms.REGISTER && o.place == forms.FIXED) {
+            val x: *emit.Record = emit.record(f, "effect.Fixed");
+            emit.member(f, x, "operand", emitted.number(i::i64));
+            emit.member(f, x, "register", emitted.number(o.fixed.row::i64));
+            vector.push[emit.Value](?fixeds, emitted.rec_value(x));
+        }
+        i = i + 1;
+    }
+    var fixed: emit.Value = emitted.name("effect.NO_FIXEDS");
+    if (fixeds.len > 0) { fixed = emit.span(f, "effect.Fixeds", "FIXED", emit.pooled(f, ?p.fixed, fixeds.data, fixeds.len::u32), fixeds.len::u32); }
+
+    val e: *emit.Record = emit.record(f, "effect.Effect");
+    emit.member(f, e, "implicit", emitted.variant(f, "effect.Registers.ruled", emitted.rec_value(implicit)));
+    emit.member(f, e, "flags", res_flags.ok);
+    emit.member(f, e, "memory", mem);
+    emit.member(f, e, "control", control_of(p, r));
+    emit.member(f, e, "stack", stack);
+    emit.member(f, e, "latency", emitted.name("effect.ONE"));
+    emit.member(f, e, "fixed", fixed);
+    emit.member(f, e, "relations", relation.values(f, ?p.related, ?r.related));
+    emit.member(f, e, "order", gen_order.value(f, ?p.ordered, ?r.order));
+    val opt_roles: opt[emit.Value] = merged_roles(p, a, r);
+    if (sel opt_roles.some) { emit.member(f, e, "roles", opt_roles.some); }
+    var one: [1]emit.Value = [1]emit.Value{emitted.rec_value(e)};
+    ret res[u32, diag.Refusal].ok{emit.pooled(f, ?p.effects, ?one[0], 1)};
+}
+
+# one term of a role rule: operand `at` left out, or given the enumerant `value`
+fun role_term(p: *pools.Pools, at: usize, absent: bool, value: u32) emit.Value {
+    val f: *emit.File   = p.f;
+    val m: *emit.Record = emit.record(f, "effect.Term");
+    emit.member(f, m, "operand", emitted.number(at::i64));
+    if (absent) { emit.member(f, m, "test", emitted.bare(f, "effect.Test.absent")); }
+    or          { emit.member(f, m, "test", emitted.variant(f, "effect.Test.enumerant", emitted.number(value::i64))); }
+    var one: [1]emit.Value = [1]emit.Value{emitted.rec_value(m)};
+    ret emit.span(f, "effect.Terms", "TERMS", emit.pooled(f, ?p.terms, ?one[0], 1), 1);
+}
+
+# an absent opmask writes every lane. zeroing applies only to registers
+fun merged_roles(p: *pools.Pools, a: *A.Allocator, r: *rows.Row) opt[emit.Value] {
+    val f:    *emit.File = p.f;
+    var mask: usize      = r.form.operands.len;
+    var zero: usize      = r.form.operands.len;
+    var i:    usize      = 0;
+    for (i < r.form.operands.len) {
+        val o: *forms.Operand = ?r.form.operands.data[i];
+        if (o.what == forms.REGISTER && o.place == forms.MASK && rows.optional(o)) { mask = i; }
+        if (o.what == forms.ZEROING)                                               { zero = i; }
+        i = i + 1;
+    }
+
+    if (mask == r.form.operands.len) { ret opt[emit.Value].none{}; }
+
+    # a merging operand is only written where the mask is absent or its register zeroed
+    var items: vector.Vector[emit.Value] = vector.init[emit.Value](a);
+    i = 0;
+    for (i < r.form.operands.len) {
+        val o: *forms.Operand = ?r.form.operands.data[i];
+        i = i + 1;
+        if (!o.merges) { cnt; }
+        val left: *emit.Record = emit.record(f, "effect.RoleRule");
+        emit.member(f, left, "operand", emitted.number((i - 1)::i64));
+        emit.member(f, left, "terms", role_term(p, mask, true, 0));
+        emit.member(f, left, "role", emitted.role(operand.WRITE));
+        vector.push[emit.Value](?items, emitted.rec_value(left));
+        if (o.what != forms.REGISTER || zero == r.form.operands.len) { cnt; }
+        val zeroed: *emit.Record = emit.record(f, "effect.RoleRule");
+        emit.member(f, zeroed, "operand", emitted.number((i - 1)::i64));
+        emit.member(f, zeroed, "terms", role_term(p, zero, false, 1));
+        emit.member(f, zeroed, "role", emitted.role(operand.WRITE));
+        vector.push[emit.Value](?items, emitted.rec_value(zeroed));
+    }
+    if (items.len == 0) { ret opt[emit.Value].none{}; }
+    ret opt[emit.Value].some{emit.span(f, "effect.RoleRules", "ROLE_RULES", emit.pooled(f, ?p.roles, items.data, items.len::u32), items.len::u32)};
+}

@@ -1,0 +1,263 @@
+# the decode dispatch of the x86 rows, written as gen_dispatch
+#
+# it is each row's configurations as cubes over the keys, an opcode holding a register in its low bits a cube per
+# register.
+
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.result.res;
+use std.types.size.usize;
+
+use A: std.allocator;
+use std.collections.vector;
+
+use x86_opcode: masc.isa.x86.opcode;
+
+use gen.diag;
+use gen.dispatch;
+use gen.emit;
+use gen.isa.x86.forms;
+use gen.isa.x86.keys;
+use gen.isa.x86.rows;
+use gen.isa.x86.tables.emission;
+use gen.set;
+
+# bits fixed under a mask, one cube of a row's match word
+rec Bits {
+    value: u64;
+    mask:  u64;
+}
+
+# the bits of a dispatch pattern that key `which` holds
+fun bits_of(ks: *keys.Keys, which: u32) u64 {
+    val k: *dispatch.Key = ?ks.field[which];
+    if (k.len >= 64) { ret ~0::u64; }
+    ret ((1::u64 << k.len::u64) - 1) << k.lo::u64;
+}
+
+# the value of key `which` in pattern `c`
+fun value_at(ks: *keys.Keys, which: u32, c: *Bits) u64 {
+    val k: *dispatch.Key = ?ks.field[which];
+    ret (c.value & bits_of(ks, which)) >> k.lo::u64;
+}
+
+# whether `r` has an operand of kind `what` that broadcasts, any of kind `what` when `broadcast` is false
+fun holds(r: *rows.Row, what: forms.What, broadcast: bool) bool {
+    var i: usize = 0;
+    for (i < r.form.operands.len) {
+        val o: *forms.Operand = ?r.form.operands.data[i];
+        if (o.what == what && (!broadcast || o.broadcast)) { ret true; }
+        i = i + 1;
+    }
+    ret false;
+}
+
+# the 66 the osz key reads of `r` under `cf`: the configuration's in the legacy space and evex map 4, where it is 66, else
+# whether its pp is 01
+fun osz_key(r: *rows.Row, cf: forms.Config) u64 {
+    if (r.space == forms.LEGACY || (r.space == forms.EVEX && r.form.map == forms.APX_MAP)) { ret cf.osz::u64; }
+    if (r.reading.simd == x86_opcode.P66)                                                  { ret 1; }
+    ret 0;
+}
+
+# the values of the rep key `r` admits, as bit v for value v, 0 for any
+fun reps_of(r: *rows.Row) u64 {
+    if (r.space != forms.LEGACY) {
+        if (r.reading.simd == x86_opcode.PF3) { ret 0x8; }
+        if (r.reading.simd == x86_opcode.PF2) { ret 0x4; }
+        ret 0x1;
+    }
+    ret r.reading.reps::u64;
+}
+
+# the evex.aaa an evex row of no opmask operand reads: apx's condition's low bits, nf, else none
+fun aaa_of(r: *rows.Row) u64 {
+    if (r.reading.scc != x86_opcode.NO_SCC)     { ret r.reading.scc::u64 & 7; }
+    if ((r.reading.flags & x86_opcode.NF) != 0) { ret 4; }
+    ret 0;
+}
+
+# `c` added to `out` where it does not hold it, false when memory runs out
+fun add_bits(out: *vector.Vector[Bits], c: Bits) bool {
+    var i: usize = 0;
+    for (i < out.len) {
+        if (out.data[i].value == c.value && out.data[i].mask == c.mask) { ret true; }
+        i = i + 1;
+    }
+    ret emission.pushed(vector.push[Bits](out, c));
+}
+
+# the cube of `r` under configuration `cf` before its repeat prefix and the registers its low bits and rex bits hold
+fun config_cube(ks: *keys.Keys, r: *rows.Row, cf: forms.Config) Bits {
+    var c:  Bits = Bits{value: 0, mask: 0};
+    val ev: bool = r.space == forms.EVEX;
+    keys.fix(ks, keys.MAP, ((r.space::u64) << 5) | r.form.map::u64, ?c.value, ?c.mask);
+    keys.fix(ks, keys.OPCODE, r.form.opcode::u64, ?c.value, ?c.mask);
+    keys.fix(ks, keys.MODE, cf.mode::u64, ?c.value, ?c.mask);
+    if (r.form.modrm)                   { keys.fix(ks, keys.DIRECT, r.form.direct::u64, ?c.value, ?c.mask); }
+    if (r.form.digit != forms.NO_DIGIT) { keys.fix(ks, keys.REG, r.form.digit::u64, ?c.value, ?c.mask); }
+    keys.fix(ks, keys.OSZ, osz_key(r, cf), ?c.value, ?c.mask);
+    keys.fix(ks, keys.W, cf.rexw::u64, ?c.value, ?c.mask);
+    keys.fix(ks, keys.REX2, cf.rex2::u64, ?c.value, ?c.mask);
+    if ((r.flags & x86_opcode.LOCKED) != 0) { keys.fix(ks, keys.LOCK, 1, ?c.value, ?c.mask); }
+    keys.fix(ks, keys.ASZ, cf.asz::u64, ?c.value, ?c.mask);
+    # evex.l'l of a register form under evex.b is its rounding, which sae ignores
+    val rounded: bool = ev && r.form.direct && cf.bcrc == 1 && holds(r, forms.ROUNDING, false);
+    if (r.space != forms.LEGACY && r.reading.length != x86_opcode.LIG && !rounded) { keys.fix(ks, keys.VL, r.reading.length::u64, ?c.value, ?c.mask); }
+    # evex.b of a memory form that broadcasts is the operand's
+    if (ev && (r.form.direct || !holds(r, forms.MEMORY, true))) { keys.fix(ks, keys.B, cf.bcrc::u64, ?c.value, ?c.mask); }
+    if (r.reading.rmdigit != forms.NO_DIGIT)                    { keys.fix(ks, keys.RM, r.reading.rmdigit::u64, ?c.value, ?c.mask); }
+    if (ev && emission.placed(r, forms.MASK) == 0xFF)           { keys.fix(ks, keys.AAA, aaa_of(r), ?c.value, ?c.mask); }
+    if (r.reading.scc != x86_opcode.NO_SCC)                     { keys.fix(ks, keys.V4, (r.reading.scc >> 3)::u64, ?c.value, ?c.mask); }
+    ret c;
+}
+
+# the cubes of `r` into `out`: one per configuration, repeat prefix it admits, register its opcode's low bits and rex
+# bits hold and rex bits it admits
+fun row_cubes(ks: *keys.Keys, r: *rows.Row, out: *vector.Vector[Bits]) bool {
+    val reps: u64   = reps_of(r);
+    var k:    usize = 0;
+    for (k < r.configs.len) {
+        val cf:   forms.Config = r.configs.data[k];
+        val base: Bits         = config_cube(ks, r, cf);
+        var rep:  u64          = 0;
+        for (rep < 4) {
+            if (reps == 0 || ((reps >> rep) & 1) != 0) {
+                var c: Bits = base;
+                if (reps != 0) { keys.fix(ks, keys.REP, rep, ?c.value, ?c.mask); }
+
+                # a register in the opcode's low bits or a rex bit takes a cube of its own
+                if (emission.placed(r, forms.LOW) != 0xFF) {
+                    val o: *forms.Operand = ?r.form.operands.data[emission.placed(r, forms.LOW)];
+                    var n: u64            = 0;
+                    for (n < 32) {
+                        val reached: bool = (cf.mode == 2 || n < 8) && (cf.rex2 == 1 || n < 16);
+                        if (reached && ((o.numbers >> n) & 1) != 0) {
+                            var d: Bits = c;
+                            keys.fix(ks, keys.OPCODE, (r.form.opcode::u64 | (n & 7)), ?d.value, ?d.mask);
+                            keys.fix(ks, keys.REXB, (n >> 3) & 3, ?d.value, ?d.mask);
+                            if (!add_bits(out, d)) { ret false; }
+                        }
+                        n = n + 1;
+                    }
+                }
+                or (r.reading.rexb != 0) {
+                    var b: u64 = 0;
+                    for (b < 4) {
+                        if (((r.reading.rexb >> b::u8) & 1) != 0 && (cf.mode == 2 || b == 0) && (cf.rex2 == 1 || b < 2)) {
+                            var d: Bits = c;
+                            keys.fix(ks, keys.REXB, b, ?d.value, ?d.mask);
+                            if (!add_bits(out, d)) { ret false; }
+                        }
+                        b = b + 1;
+                    }
+                }
+                or (!add_bits(out, c)) { ret false; }
+            }
+            rep = rep + 1;
+        }
+        k = k + 1;
+    }
+    ret true;
+}
+
+# the cubes of `cubes` joined where every value a field's reader returns is a cube that is otherwise one, the field
+# left open, until no more join
+fun join_cubes(a: *A.Allocator, ks: *keys.Keys, cubes: *vector.Vector[Bits]) bool {
+    var changed: bool = true;
+    for (changed) {
+        changed = false;
+        var f: u32 = 0;
+        for (f < keys.FIELD_COUNT) {
+            val k: *dispatch.Key = ?ks.field[f];
+            if (k.len <= 6) {
+                val bits: u64                 = bits_of(ks, f);
+                val dom:  u64                 = keys.domain(f, k.len);
+                var kept: vector.Vector[Bits] = vector.init[Bits](a);
+                var dead: vector.Vector[bool] = vector.init[bool](a);
+                var i:    usize               = 0;
+                for (i < cubes.len) {
+                    if (!emission.pushed(vector.push[bool](?dead, false))) { ret false; }
+                    i = i + 1;
+                }
+
+                i = 0;
+                for (i < cubes.len) {
+                    if (!dead.data[i]) {
+                        val c: *Bits = ?cubes.data[i];
+                        if ((c.mask & bits) == bits) {
+                            var seen: u64   = 1::u64 << value_at(ks, f, c);
+                            var j:    usize = i + 1;
+                            for (j < cubes.len) {
+                                val d: *Bits = ?cubes.data[j];
+                                if (!dead.data[j] && d.mask == c.mask && (d.value & ~bits) == (c.value & ~bits)) { seen = seen | (1::u64 << value_at(ks, f, d)); }
+                                j = j + 1;
+                            }
+
+                            # the field is left open where every value of it is a cube
+                            if ((seen & dom) == dom) {
+                                j = i + 1;
+                                for (j < cubes.len) {
+                                    val d: *Bits = ?cubes.data[j];
+                                    if (!dead.data[j] && d.mask == c.mask && (d.value & ~bits) == (c.value & ~bits)) { dead.data[j] = true; }
+                                    j = j + 1;
+                                }
+                                if (!emission.pushed(vector.push[Bits](?kept, Bits{value: c.value & ~bits, mask: c.mask & ~bits}))) { ret false; }
+                                changed = true;
+                            }
+                            or (!emission.pushed(vector.push[Bits](?kept, @c))) { ret false; }
+                        }
+                        or (!emission.pushed(vector.push[Bits](?kept, @c))) { ret false; }
+                    }
+                    i = i + 1;
+                }
+
+                @cubes = kept;
+            }
+            f = f + 1;
+        }
+    }
+    ret true;
+}
+
+# the dispatch over every row's configurations, each a cube over the keys, joined where they cover a field
+pub fun dispatch_table(c: *set.Context, a: *A.Allocator, in: *emission.Input) err[diag.Refusal] {
+    val rs:   *vector.Vector[*rows.Row]       = in.rows;
+    var pats: vector.Vector[dispatch.Pattern] = vector.init[dispatch.Pattern](a);
+    var i:    usize                           = 0;
+    for (i < rs.len) {
+        val r:     *rows.Row           = rs.data[i];
+        var cubes: vector.Vector[Bits] = vector.init[Bits](a);
+        if (!row_cubes(in.keys, r, ?cubes))  { ret err[diag.Refusal].err{emission.memory(r.key)}; }
+        if (!join_cubes(a, in.keys, ?cubes)) { ret err[diag.Refusal].err{emission.memory(r.key)}; }
+
+        val n:         usize                        = cubes.len;
+        val res_words: res[*u64, A.Error]           = A.allocate[u64](a, n * 2);
+        val res_made:  res[*dispatch.Cube, A.Error] = A.allocate[dispatch.Cube](a, n);
+        if (sel res_words.err) { ret err[diag.Refusal].err{emission.memory(r.key)}; }
+        if (sel res_made.err)  { ret err[diag.Refusal].err{emission.memory(r.key)}; }
+        var k: usize = 0;
+        for (k < n) {
+            res_words.ok[k * 2]     = cubes.data[k].value;
+            res_words.ok[k * 2 + 1] = cubes.data[k].mask;
+            res_made.ok[k]          = dispatch.Cube{value: ?res_words.ok[k * 2], mask: ?res_words.ok[k * 2 + 1]};
+            k                       = k + 1;
+        }
+        vector.push[dispatch.Pattern](?pats, dispatch.Pattern{row: i::u32, name: r.key, cubes: res_made.ok, count: n::u32});
+        i = i + 1;
+    }
+
+    # the tree over every row's cubes, written as gen_dispatch
+    var space:     dispatch.Space                    = dispatch.Space{words: 1, keys: in.keys.keys.data, key_count: in.keys.keys.len::u32};
+    val res_built: res[dispatch.Built, diag.Refusal] = dispatch.build(a, ?space, pats.data, pats.len::u32);
+    if (sel res_built.err) { ret err[diag.Refusal].err{res_built.err}; }
+    val res_opened: res[*emit.File, diag.Refusal] = set.table(c, "dispatch");
+    if (sel res_opened.err) { ret err[diag.Refusal].err{res_opened.err}; }
+    val f: *emit.File = res_opened.ok;
+    emit.uses(f, "masc.isa.x86.gen_key");
+    var b: dispatch.Built = res_built.ok;
+    dispatch.declare(f, "gen_key.KEYS", in.keys.keys.len::u32, ?b);
+    ret err[diag.Refusal].ok{};
+}

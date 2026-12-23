@@ -12,7 +12,11 @@ in three steps (`masc.inline`):
    accesses, stack and control, which the allocator reads as it reads one
    instruction's.
 3. `encode` writes the block through the builder once every operand has its
-   location.
+   location. It answers what it wrote where the consumer asks (`Encoded`): the
+   count of its instructions, those that name an operand, and each symbolic
+   operand with its label or symbol. A consumer checking constant time makes
+   the walk's sites of the last, so a jump out of the block to a symbol the
+   text names is a tail call to the walk (`Site.leaves`).
 
 The `inline` command runs all three on one file, with each operand placed in
 a register the command line names.
@@ -29,7 +33,9 @@ A block is one statement after another:
   no row names. A data directive may declare the registers its bytes write,
   as `.byte 0x0f, 0x31 :: writes(rax, rdx)`
 - a state directive of the dialect, as x86's `.code32`, for the statements
-  after it. The block ends at the state it starts at
+  after it. The block ends at the state its directives start at
+- an instruction that names no operand and switches state, as AArch64's
+  `smstart sm`, which the statements after it are read under
 
 An operand is written `{name}` where an instruction takes a whole operand.
 Only a name the consumer declares is an operand: any other braced text is the
@@ -54,6 +60,11 @@ the 32 xmm registers of avx-512 is placed in xmm0 to xmm15 for the legacy
 `movss`, which reaches no higher. Each statement naming the operand narrows
 it further until all admit it, and the consumer places it within what it
 settled at, as `placed_as` answers and `holds` checks.
+
+A memory operand is read at an address of a register alone, which every row
+takes. An address with a displacement a row's form cannot hold is refused by
+`encode`, so a consumer asks `admits` once the displacement is known, and
+forms an address the block does not take in a register first.
 
 ## The inline command
 

@@ -24,7 +24,7 @@ grows by new calls and never by changing these.
 | `masc.build.state`   | the builder's state record, its sections, fragments, labels and records |
 | `masc.build.stats`   | what a builder measures of its work when asked                       |
 | `masc.build.trait`   | the traits an object states, from the source and its instructions    |
-| `masc.emit`          | code one instruction at a time by row and operands: `start`, an operand call per kind, `put`, and `sequence` for a pair under one relocation |
+| `masc.emit`          | code one instruction at a time, an `Instruction` the caller fills with a row and its operand values: `put`, and `sequence` for a pair under one relocation, both checking it as it is written |
 | `masc.emit.cfi`      | call frame facts as calls on the builder                             |
 | `masc.emit.line`     | line facts: a file table and one location per run of instructions    |
 | `masc.emit.listing`  | the builder's listing, source text that assembles alone to the same object |
@@ -48,11 +48,11 @@ Per set, the list forwards the generated catalogs a compiler names rows,
 registers and extensions by: for x86 `x86_gen_extension`,
 `x86_gen_register`, `x86_gen_row`, `x86_gen_row_index` and `x86_set`, for
 AArch64 `aarch64_field`, `aarch64_gen_extension`, `aarch64_gen_register`,
-`aarch64_gen_row` and `aarch64_set`, for RISC-V the same four generated
-modules, `riscv_mode` and `riscv_set`, for wasm its generated rows and
-extensions with `wasm_body`, `wasm_fixup`, `wasm_kind`, `wasm_leb`,
-`wasm_object`, `wasm_stream`, `wasm_text` and `wasm_valtype`, and for SPIR-V
-`spirv_gen_extension`, `spirv_gen_operand`, `spirv_gen_row`,
+`aarch64_gen_row`, `aarch64_gen_row_index` and `aarch64_set`, for RISC-V the
+same four generated modules, `riscv_mode` and `riscv_set`, for wasm its
+generated rows and extensions with `wasm_body`, `wasm_fixup`, `wasm_kind`,
+`wasm_leb`, `wasm_object`, `wasm_stream`, `wasm_text` and `wasm_valtype`,
+and for SPIR-V `spirv_gen_extension`, `spirv_gen_operand`, `spirv_gen_row`,
 `spirv_gen_row_index` and `spirv_kind`.
 
 ## The core

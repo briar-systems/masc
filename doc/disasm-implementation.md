@@ -19,13 +19,29 @@ resumes where the processor would, as x86's `c1 c1 01`, which `rol ecx, 1`
 reads to the shorter d1 row, is `.byte 0xc1, 0xc1, 0x01` then
 `# rol ecx, 1`, and bytes no row decodes in the set's parcels. either is
 refused where the set's dialect has no one-byte data directive, as
-spir-v's. a set
-with a typed stream is read under a stream begun with the disassembly, to
-which every statement that reads back adds what it defines, so the
-statements after it read as the assembler read them. a relocation
-against a section symbol, or against a symbol with no name, names a label
-the disassembler states at its place, spelled by the dialect's temporary stem,
-which the format keeps out of its symbol table, as mach-o's `Ltmp`.
+spir-v's.
+
+an assembler lays the branches of a section out together, each from its
+shortest form and grown while its target is out of reach, so whether a bare
+branch reads back to the length the object holds turns on the branches around
+it. that layout is run over each section before its text is written
+(`masc.disasm.branches`), and a branch it leaves shorter than the object holds
+is written so it stays long, by x86's `{disp32}` or under risc-v's
+`.option norvc`.
+
+a set with a typed stream is read under a stream begun with the disassembly,
+to which every statement that reads back adds what it defines, so the
+statements after it read as the assembler read them. a relocation against a
+section symbol, or against a symbol with no name, names a label the
+disassembler states at its place, spelled by the dialect's temporary stem,
+which the format keeps out of its symbol table, as mach-o's `Ltmp`. a label
+stands only where a statement starts, so the code is read once before it is
+written for where its instructions start. a place inside one, as the addend of
+a jump table's place-relative entry often makes, is named by the label at the
+instruction's start and an addend, and a branch to one keeps its number. code
+a label or a relocation cuts off the unit the set's instructions keep, as a
+label in the middle of an aarch64 word, prints as data up to the next place an
+instruction may start.
 
 a mapping symbol, as elf's `$x` and `$d` where mink's pair of the dialect's
 format and the object's architecture states them (`mink.format.pair.Mapping`), is a fact of its section and
@@ -82,7 +98,8 @@ directive, each held to the stream's bytes at its place. a module with text
 of its own (`stream.Module.printed`) is printed by its set from the neutral
 object and read back whole to one, and the bytes the format writes of the
 object it reads back to must be the ones it writes of the object it was
-printed from. the module holds
+printed from. a relocatable wasm object is no such module, as the text format has
+no syntax for its symbols and relocations, and is refused. the module holds
 the object's index entries as the format numbers them, and its text enters
 no section, so neither entries nor a section's kind or name are refused for
 it, and a refusal at a place of the module names its offset in the bytes
@@ -92,7 +109,11 @@ densely: a module disassembled and reassembled through the neutral object
 is an equivalent one with its ids renumbered, and the byte-exact round trip
 of a file is mink's native one.
 
-a line table is written as `.file` and `.loc` lines, and call frame records
+a line table is written as `.file` and `.loc` lines, a row's `.loc` before the
+statement it starts at, instructions or data. the assembler's location passes
+over an alignment, so padding a row starts at is written as the instructions
+it holds and not as `.balign`. a warning the object hands the link is the
+`.gnu.warning` section that states it, and call frame records are written
 as the call frame directives: `.cfi_startproc` right after the label of the
 function where its frame begins, then its pointers and signal mark, each
 rule as its directive before the statement it takes effect at, and
@@ -100,7 +121,8 @@ rule as its directive before the statement it takes effect at, and
 `.cfi_sections`. what the text cannot
 state is refused, naming the section and offset, with the output left as it
 was: a line sequence the `.loc` lines cannot state, a frame that does not
-begin from the set's starting rules, a frame rule no directive states,
+begin from the set's starting rules, a rule at an offset the set's alignment
+factors do not divide, a frame rule no directive states,
 frames that overlap, a frame on a format whose unwind table no call frame
 directive states, a group that is no comdat
 group, a link-order owner no name reads back to, a note record held apart
@@ -110,9 +132,11 @@ written as the directive that enters its kind by name, as `.text`, and is
 refused when no directive enters its kind. the first section of a name, a
 nameless one going by its directive's, is entered by it, and every later one
 of that name is opened apart by the dialect's unique number, as elf's
-`.section .text, "ax", @progbits, unique, 1`, or, a section loaded whole in
-no group, by its leader, as coff's `.section .text, "xr", one_only, name`,
-and refused under a dialect that keeps no two sections of one name apart.
+`.section .text, "ax", @progbits, unique, 1`. coff has no such number: a
+section in no group that a link drops unless something reaches it is written
+by its leader, as `.section .text, "xr", one_only, name`, the first of its
+name or not, and one a link always keeps is written plain. a later section
+the dialect states no way apart is refused.
 the traits an object states are the caller's to give the assembler again,
 as they were the caller's to give, and `unwritten` reports them, as the abi
 row and trait rows the caller gives, so none is left out silently. the facts a format keys to itself, as an ELF section's type number, are the format's, which no

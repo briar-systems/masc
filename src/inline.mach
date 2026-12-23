@@ -62,9 +62,7 @@ use std.types.view.View;
 use A: std.allocator;
 use std.collections.vector;
 
-use mink.base.fail;
 use mink_format: mink.catalog.format;
-use mink_trait:  mink.catalog.trait;
 
 use masc.asm.source;
 use masc.build;
@@ -73,12 +71,14 @@ use build_label:   masc.build.label;
 use build_refusal: masc.build.refusal;
 use build_state:   masc.build.state;
 use build_trait:   masc.build.trait;
+use masc.codec;
 use masc.codec.narrow;
 use masc.core.config;
 use masc.core.diagnostic;
 use masc.core.effect;
 use masc.core.field;
 use masc.core.footprint;
+use masc.core.inst;
 use masc.core.mode;
 use masc.core.operand;
 use masc.core.quantity;
@@ -110,10 +110,13 @@ pub rec Block {
 # bits:     how many bits its value has
 # signed:   whether it is read as signed
 # symbolic: whether a symbol plus an addend may stand for it
+# value:    the value where the consumer knows it, which the instruction need admit alone rather than every value of
+#           `bits` bits
 pub rec Immediate {
     bits:     u8;
     signed:   bool;
     symbolic: bool;
+    value:    opt[i64];
 }
 
 # what a chosen operand may be placed in, tried in order: an immediate where `constant`, a register of `class` where
@@ -207,6 +210,45 @@ pub rec Use {
 # its bytes
 pub val UNCOUNTED: u32 = 0xffff_ffff;
 
+# a symbolic operand of an instruction of a block, as an encode wrote it
+# ---
+# at:      the label at the first instruction its statement wrote
+# step:    how many instructions the statement wrote before it, a sequence's counted one by one
+# operand: the operand of that instruction it fills, of the row it was written in before the builder relaxes it
+# symbol:  what fills it: a label of the builder, named where the block's text or a location names it and nameless for
+#          a place of the block, what it adds and the fixup kind it is applied as, the operand's default where the text
+#          states none
+pub rec Reference {
+    at:      build_state.Label;
+    step:    u32;
+    operand: u8;
+    symbol:  operand.Symbol;
+}
+
+# what an encode wrote, which a consumer that reads the code again tells its instructions apart by
+# ---
+# steps:      how many instructions the block wrote, each one the set decodes, or UNCOUNTED where a data directive stops
+#             the count
+# uses:       each instruction that names an operand, up to the first data directive, whose bytes no count of
+#             instructions follows
+# references: each symbolic operand, in the order of the code, a jump to a symbol the text names among them
+pub rec Encoded {
+    steps:      u32;
+    uses:       vector.Vector[Use];
+    references: vector.Vector[Reference];
+}
+
+# nothing written yet, `encoded_dnit` gives it back
+pub fun encoded_init(a: *A.Allocator) Encoded {
+    ret Encoded{steps: 0, uses: vector.init[Use](a), references: vector.init[Reference](a)};
+}
+
+# the storage of `e` given back
+pub fun encoded_dnit(e: *Encoded) {
+    vector.dnit[Use](?e.uses);
+    vector.dnit[Reference](?e.references);
+}
+
 pub val UNAVAILABLE: str = "inline assembly is not available on this instruction set";
 pub val UNDECLARED:  str = "the block declares no operand of this name";
 pub val OUTSIDE:     str = "the instruction does not admit every value of this operand's constraint here";
@@ -225,7 +267,7 @@ pub val UNSWITCHED:  str = "the set does not switch this state within an object"
 pub val UNRETURNED:  str = "the block ends at another state than it starts at";
 pub val UNSTATED:    str = "the block's selection does not take this state";
 
-# no operand, as `Parsed.refused` holds before a probe refuses one
+# no operand
 val NO_NAME: u32 = 0xffff_ffff;
 
 # the symbol a probe reads for a name in the text, which no builder holds
@@ -304,7 +346,6 @@ rec Item {
 # count:       how many operands there are
 # narrowings:  for each operand, the largest part of its place a row of the statement read last admits, none for none
 # starved:     whether the allocator refused a probe the room it took
-# refused:     the operand whose name a probe refused last, NO_NAME for none
 # spelled:     the operands' names, each followed by a nul
 # spelled_len: its length
 # items:       its statements in order
@@ -313,13 +354,16 @@ rec Item {
 # writes:      each declaration's registers
 # accesses:    the accesses the last effects answered, which the footprint it filled points into
 # merged:      the exclusion lists a settled place holds that no row states
-# views:       the contexts its state directives put in force, each at its own state, held as long as the block, as
-#              the builder keeps the context it wrote a statement under
+# views:       the contexts its state directives and instructions put in force, each at its own state, held as long as
+#              the block, as the builder keeps the context it wrote a statement under
+# switched:    whether a directive of the block puts statements at another state
 # stores:      the reader's storage, grown to the largest statement read
 # spans:       where the last read left the offset each value was read at
+# heard:       the instructions of the statement being read, reused from one to the next
 rec Parsed {
     a:           *A.Allocator;
     text:        *u8;
+    read:        *u8;
     len:         usize;
     origin:      diagnostic.Position;
     set:         *set.Set;
@@ -332,7 +376,6 @@ rec Parsed {
     narrowings:  *opt[Registers];
     starved:     bool;
     count:       u32;
-    refused:     u32;
     spelled:     *u8;
     spelled_len: usize;
     items:       vector.Vector[Item];
@@ -342,8 +385,10 @@ rec Parsed {
     accesses:    vector.Vector[effect.Access];
     merged:      vector.Vector[Merged];
     views:       vector.Vector[*narrow.Narrowed];
+    switched:    bool;
     stores:      core_syntax.Stores;
     spans:       [SPANS]usize;
+    heard:       relax.Expansion;
 }
 
 # an exclusion list a block holds, its numbers and the room taken for them
@@ -359,12 +404,22 @@ rec Numbered {
     next:   u32;
 }
 
+# an operand a probe reads at a location rather than at one its constraint admits
+# ---
+# operand: the operand, by its index in the block's operands
+# at:      its location
+rec Asked {
+    operand: u32;
+    at:      *Location;
+}
+
 # one read of a statement
 # ---
 # p:         the block
 # item:      the statement
 # index:     its index among the block's statements
 # locations: the operands' locations when encoding, nil when probing
+# asked:     the one operand a probe reads at a location of its own, none when it reads every one at its constraint's
 # b:         the builder an encode writes through, nil when probing
 # numbered:  an encode's numbered labels
 # spelled:   a name spelled with a nul after it, as the builder takes it
@@ -375,6 +430,7 @@ rec Reading {
     item:      *Item;
     index:     u32;
     locations: *Location;
+    asked:     opt[Asked];
     b:         *build_state.Builder;
     numbered:  *vector.Vector[Numbered];
     spelled:   *vector.Vector[u8];
@@ -534,7 +590,7 @@ fun numbered_reference(v: View, n: *u64, back: *bool) bool {
 fun reader(g: *Reading, st: *source.Statement, named: *core_syntax.Named, symbols: *core_syntax.Symbols, ctx: *state.Context, modes: *mode.State) core_syntax.Reader {
     val p:  *Parsed            = g.p;
     var rd: core_syntax.Reader = core_syntax.Reader{
-        text:    p.text,
+        text:    st.text,
         start:   st.head.at,
         at:      st.head.at,
         end:     end_of(st),
@@ -585,7 +641,17 @@ fun named_slot(p: *Parsed, item: *Item, step: u32, k: u32) bool {
     ret sel opt_found.some;
 }
 
-# the value a name of the text stands for as operand `desc`: a probe of its constraint, or its location when encoding
+# the location a read takes operand `k` at, nil for one it probes the constraint of
+fun located(g: *Reading, k: u32) *Location {
+    if (g.locations != nil) { ret ?g.locations[k]; }
+    if (sel g.asked.some) {
+        if (g.asked.some.operand == k) { ret g.asked.some.at; }
+    }
+    ret nil;
+}
+
+# the value a name of the text stands for as operand `desc`: a probe of its constraint, or the location the read takes it
+# at
 fun name_read(context: ptr, r: *core_syntax.Reader, desc: *operand.Operand, out: *operand.Value) opt[err[diagnostic.Diagnostic]] {
     val g:  *Reading = context::*Reading;
     val at: usize    = r.at;
@@ -595,12 +661,10 @@ fun name_read(context: ptr, r: *core_syntax.Reader, desc: *operand.Operand, out:
     val n: *Name = opt_found.some;
     r.at = at + n.len;
     var err_probe: err[diagnostic.Diagnostic] = err[diagnostic.Diagnostic].ok{};
-    if (g.locations == nil) { err_probe = probe(g.p, r, desc, n.operand, at, n.len, out); }
-    or                      { err_probe = placed(r, desc, ?g.locations[n.operand], at, n.len, out); }
-    if (sel err_probe.err) {
-        r.at        = at;
-        g.p.refused = n.operand;
-    }
+    val location:  *Location                  = located(g, n.operand);
+    if (location != nil)   { err_probe = placed(r, desc, location, at, n.len, out); }
+    or                     { err_probe = probe(g.p, r, desc, n.operand, at, n.len, out); }
+    if (sel err_probe.err) { r.at = at; }
     ret opt[err[diagnostic.Diagnostic]].some{err_probe};
 }
 
@@ -615,8 +679,6 @@ fun name_address(context: ptr, r: *core_syntax.Reader, at: usize) bool {
         ret sel location.memory;
     }
     val o: *Operand = ?g.p.operands[n.operand];
-    # a name that is not yet memory where the syntax wants an address is the probe's refusal of its place
-    if (!(sel o.constraint.memory)) { g.p.refused = n.operand; }
     ret sel o.constraint.memory;
 }
 
@@ -648,10 +710,16 @@ fun constrained_bounds(c: *Immediate) Bounds {
     ret Bounds{low: 0, high: power(bits) - 1};
 }
 
-# whether immediate operand `imm` admits every value constraint `c` does
+# whether immediate operand `imm` admits every value constraint `c` does, its value alone where the consumer knows it
 fun covers_immediate(imm: *operand.Immediate, c: *Immediate) bool {
-    if (imm.format != operand.INTEGER || imm.scale != 0 || imm.excluded.len != 0) { ret false; }
-    if (c.symbolic && imm.fixup == operand.NO_FIXUP)                              { ret false; }
+    if (imm.format != operand.INTEGER)               { ret false; }
+    if (c.symbolic && imm.fixup == operand.NO_FIXUP) { ret false; }
+    if (sel c.value.some) {
+        val opt_why: opt[str] = codec.unrepresentable(imm, c.value.some);
+        ret sel opt_why.none && !operand.excludes_value(imm, c.value.some);
+    }
+    if (imm.scale != 0 || imm.excluded.len != 0) { ret false; }
+
     val have: Bounds = admitted_bounds(imm);
     val want: Bounds = constrained_bounds(c);
     ret have.low <= want.low && want.high <= have.high;
@@ -934,7 +1002,10 @@ fun probe(p: *Parsed, r: *core_syntax.Reader, desc: *operand.Operand, k: u32, at
     if (sel c.immediate) {
         if (sel shape.immediate) {
             if (covers_immediate(?shape.immediate, ?c.immediate)) {
-                @out = operand.Value.immediate{0};
+                # the row reads the value itself where it is known, which its own checks then judge
+                var known: i64 = 0;
+                if (sel c.immediate.value.some) { known = c.immediate.value.some; }
+                @out = operand.Value.immediate{known};
                 ret err[diagnostic.Diagnostic].ok{};
             }
         }
@@ -1078,6 +1149,7 @@ fun make(a: *A.Allocator, text: View, origin: diagnostic.Position, s: *set.Set, 
     val p: *Parsed = res_allocate.ok;
     p.a           = a;
     p.text        = nil;
+    p.read        = nil;
     p.len         = text.len;
     p.origin      = origin;
     p.set         = s;
@@ -1089,8 +1161,8 @@ fun make(a: *A.Allocator, text: View, origin: diagnostic.Position, s: *set.Set, 
     p.choices     = nil;
     p.narrowings  = nil;
     p.starved     = false;
+    p.switched    = false;
     p.count       = operands.len;
-    p.refused     = NO_NAME;
     p.spelled     = nil;
     p.spelled_len = 0;
     p.items       = vector.init[Item](a);
@@ -1107,6 +1179,12 @@ fun make(a: *A.Allocator, text: View, origin: diagnostic.Position, s: *set.Set, 
         ret opt[*Parsed].none{};
     }
     p.text = res_copied.ok;
+    val res_read: res[*u8, A.Error] = A.allocate[u8](a, text.len);
+    if (sel res_read.err) {
+        parsed_dnit(p);
+        ret opt[*Parsed].none{};
+    }
+    p.read = res_read.ok;
     var i: usize = 0;
     for (i < text.len) {
         p.text[i] = text.data[i];
@@ -1167,6 +1245,7 @@ fun make(a: *A.Allocator, text: View, origin: diagnostic.Position, s: *set.Set, 
 fun parsed_dnit(p: *Parsed) {
     val a: *A.Allocator = p.a;
     if (p.text != nil)       { A.deallocate[u8](a, p.text, p.len); }
+    if (p.read != nil)       { A.deallocate[u8](a, p.read, p.len); }
     if (p.spelled != nil)    { A.deallocate[u8](a, p.spelled, p.spelled_len); }
     if (p.operands != nil)   { A.deallocate[Operand](a, p.operands, p.count::usize); }
     if (p.choices != nil)    { A.deallocate[Constraint](a, p.choices, p.count::usize); }
@@ -1206,7 +1285,7 @@ fun note_names(p: *Parsed, it: *Item) bool {
     var i:   usize = it.st.head.at;
     it.names = Range{first: p.names.len::u32, len: 0};
     for (i < end) {
-        val len: usize = braced(p.text, i, end);
+        val len: usize = braced(it.st.text, i, end);
         if (len == 0) {
             i = i + 1;
             cnt;
@@ -1226,7 +1305,7 @@ fun undeclared(p: *Parsed, it: *Item) opt[diagnostic.Diagnostic] {
     val end: usize = end_of(?it.st);
     var i:   usize = it.st.head.at;
     for (i < end) {
-        val len: usize = braced(p.text, i, end);
+        val len: usize = braced(it.st.text, i, end);
         if (len == 0) {
             i = i + 1;
             cnt;
@@ -1241,7 +1320,7 @@ fun undeclared(p: *Parsed, it: *Item) opt[diagnostic.Diagnostic] {
 # a reader over the operands of data directive `it`, which reads numbers and register names alone
 fun body_reader(p: *Parsed, it: *Item) core_syntax.Reader {
     val body: source.Token = it.st.body;
-    ret core_syntax.Reader{text: p.text, start: body.at, at: body.at, end: body.at + body.len, origin: body.position, codec: p.set.codec, ctx: it.view, syntax: p.syntax, modes: ?p.modes, symbols: nil, context: nil, row: nil, format: p.format, named: nil, spans: nil};
+    ret core_syntax.Reader{text: it.st.text, start: body.at, at: body.at, end: body.at + body.len, origin: body.position, codec: p.set.codec, ctx: it.view, syntax: p.syntax, modes: ?p.modes, symbols: nil, context: nil, row: nil, format: p.format, named: nil, spans: nil};
 }
 
 # the offset of the declaration `::` in the operands of a data directive, the end of its operands when it has none
@@ -1410,12 +1489,40 @@ fun switch_to(p: *Parsed, it: *Item, placed: state.Placed, values: *state.Settin
     ret true;
 }
 
+# the state instruction statement `it`, which names no operand, enters put over `values` and `view`, under which the
+# statements after it are read, as `smstart sm` enters streaming mode. one that does not read enters none, its refusal
+# the check's. false when the allocator refused
+fun entered_by(p: *Parsed, it: *Item, values: *state.Settings, view: **state.Context) bool {
+    if (p.set.source.entered == nil) { ret true; }
+    var g:        Reading                                  = Reading{p: p, item: it, index: 0, locations: nil, asked: opt[Asked].none{}, b: nil, numbered: nil, spelled: nil, named: nil, failed: opt[build_refusal.Refusal].none{}};
+    val ex:       *relax.Expansion                         = ?p.heard;
+    val res_read: res[err[diagnostic.Diagnostic], A.Error] = read_statement(?g, it.view, ?p.modes, ex);
+    if (sel res_read.err)    { ret false; }
+    if (sel res_read.ok.err) { ret true; }
+
+    var next: state.Settings = @values;
+    var i:    u32            = 0;
+    for (i < ex.count) {
+        val step: inst.Inst = inst.Inst{row: ex.steps[i].row, values: ?ex.steps[i].values[0], count: ex.steps[i].row.operands.len, form: ex.steps[i].form};
+        next = core_source.entering(?p.set.source, ?step, next);
+        i    = i + 1;
+    }
+    if (same_settings(?next, values)) { ret true; }
+    val res_view: res[*state.Context, state.Error] = view_at(p, next);
+    if (sel res_view.err) { ret !sel res_view.err.memory; }
+    @values = next;
+    @view   = res_view.ok;
+    ret true;
+}
+
 # the statements of the block read into its items, each refusal of one gathered, false when the allocator refused
 fun lex(p: *Parsed, got: *vector.Vector[diagnostic.Diagnostic]) bool {
-    var l:      source.Lexer   = source.lexer(p.text, p.len, p.origin, ?p.set.source);
+    var l:      source.Lexer   = source.lexer(p.text, p.read, p.len, p.origin, ?p.set.source);
     var feed:   source.Feed    = source.feed(?l);
     var values: state.Settings = p.ctx.values;
     var view:   *state.Context = p.ctx;
+    # the state the block's directives leave, which it returns from, apart from what its instructions enter and leave
+    var stated: state.Settings = p.ctx.values;
     var last:   source.Token;
     var st:     source.Statement;
     for {
@@ -1423,7 +1530,7 @@ fun lex(p: *Parsed, got: *vector.Vector[diagnostic.Diagnostic]) bool {
         # text the source model cannot split into statements ends the reading of the block
         if (sel res_more.err) { ret diagnose(p.a, got, res_more.err); }
         if (!res_more.ok) {
-            if (!same_settings(?values, ?p.ctx.values)) { ret diagnose(p.a, got, refusal(p, UNRETURNED, last.at, last.len)); }
+            if (!same_settings(?stated, ?p.ctx.values)) { ret diagnose(p.a, got, refusal(p, UNRETURNED, last.at, last.len)); }
             ret true;
         }
         var it: Item = Item{st: st, names: EMPTY, number: 0, width: 0, data: EMPTY, declared: false, writes: EMPTY, switched: false, view: view};
@@ -1440,7 +1547,9 @@ fun lex(p: *Parsed, got: *vector.Vector[diagnostic.Diagnostic]) bool {
             if (sel opt_placed.some) {
                 it.switched = true;
                 last        = st.head;
+                p.switched  = true;
                 if (!switch_to(p, ?it, opt_placed.some, ?values, ?view, got)) { ret false; }
+                stated.at[opt_placed.some.axis] = values.at[opt_placed.some.axis];
             }
             or (it.width == 0) {
                 if (!diagnose(p.a, got, refusal(p, DIRECTIVE, st.head.at, st.head.len))) { ret false; }
@@ -1454,35 +1563,103 @@ fun lex(p: *Parsed, got: *vector.Vector[diagnostic.Diagnostic]) bool {
             }
         }
         or {
-            if (!note_names(p, ?it)) { ret false; }
+            if (!note_names(p, ?it))                                      { ret false; }
+            if (it.names.len == 0 && !entered_by(p, ?it, ?values, ?view)) { ret false; }
         }
         if (!held(vector.push[Item](?p.items, it))) { ret false; }
     }
 }
 
-# instruction statement `index` read under the block's context with every name a probe of its constraint, its refusal
-# gathered, false when the allocator refused
-fun check(p: *Parsed, index: u32, got: *vector.Vector[diagnostic.Diagnostic]) bool {
-    val it: *Item   = ?p.items.data[index::usize];
-    var g:  Reading = Reading{p: p, item: it, index: index, locations: nil, b: nil, numbered: nil, spelled: nil, named: nil, failed: opt[build_refusal.Refusal].none{}};
-    var ex: relax.Expansion;
-    p.refused = NO_NAME;
-    var k: u32 = 0;
+# instruction statement `it`, at `index`, read with every name a probe of its operand's place, but the operand `asked`
+# names, which is read at the location it states
+fun probed(p: *Parsed, it: *Item, index: u32, asked: opt[Asked]) res[err[diagnostic.Diagnostic], A.Error] {
+    var g:  Reading          = Reading{p: p, item: it, index: index, locations: nil, asked: asked, b: nil, numbered: nil, spelled: nil, named: nil, failed: opt[build_refusal.Refusal].none{}};
+    val ex: *relax.Expansion = ?p.heard;
+    var k:  u32              = 0;
     for (k < p.count) {
         p.narrowings[k] = opt[Registers].none{};
         k               = k + 1;
     }
-    val res_read: res[err[diagnostic.Diagnostic], A.Error] = read_statement(?g, it.view, ?p.modes, ?ex);
+    ret read_statement(?g, it.view, ?p.modes, ex);
+}
+
+# instruction statement `index` read under the block's context, its refusal gathered and the operand at fault moved to
+# its next place, which `moved` states, false when the allocator refused
+fun check(p: *Parsed, index: u32, got: *vector.Vector[diagnostic.Diagnostic], moved: *bool) bool {
+    val it: *Item = ?p.items.data[index::usize];
+    @moved = false;
+    val res_read: res[err[diagnostic.Diagnostic], A.Error] = probed(p, it, index, opt[Asked].none{});
     if (sel res_read.err)     { ret false; }
     if (p.starved)            { ret false; }
     if (!sel res_read.ok.err) { ret true; }
-    # a statement refused where no probe refused a name may refuse a place one of its names took, as an immediate read
-    # as the displacement of an address it spells in part, so its last chosen name not yet in memory is the cause
-    if (p.refused >= p.count) { p.refused = unsettled(p, it); }
+
     # a name the block declares no operand of is the cause before the syntax's refusal of what it reads there
     val opt_named: opt[diagnostic.Diagnostic] = undeclared(p, it);
-    if (sel opt_named.some) { ret diagnose(p.a, got, opt_named.some); }
-    ret diagnose(p.a, got, res_read.ok.err);
+    if (sel opt_named.some)                   { ret diagnose(p.a, got, opt_named.some); }
+    if (!diagnose(p.a, got, res_read.ok.err)) { ret false; }
+
+    # the operand whose name the refusal is at is the one to move
+    val at_fault: u32 = named_at(p, it, res_read.ok.err.span.start.offset);
+    if (at_fault != NO_NAME) {
+        @moved = demoted(p, at_fault);
+        ret true;
+    }
+    val res_settled: res[bool, A.Error] = settled(p, it, index);
+    if (sel res_settled.err) { ret false; }
+    @moved = res_settled.ok;
+    ret true;
+}
+
+# the operand of the name statement `it` writes at byte `offset` of the caller's file, NO_NAME for none
+fun named_at(p: *Parsed, it: *Item, offset: usize) u32 {
+    var i: u32 = 0;
+    for (i < it.names.len) {
+        val n: *Name = ?p.names.data[(it.names.first + i)::usize];
+        if (p.origin.offset + n.at == offset) { ret n.operand; }
+        i = i + 1;
+    }
+    ret NO_NAME;
+}
+
+# a statement refused at no name, as an immediate read as the displacement of an address it spells in part, settled by
+# moving its names to later places, the last first, until it reads or is refused at a name, and then every move it
+# reads without undone. false when no moves make it read, with every operand where it was
+fun settled(p: *Parsed, it: *Item, index: u32) res[bool, A.Error] {
+    var before: vector.Vector[Constraint] = vector.init[Constraint](p.a);
+    fin { vector.dnit[Constraint](?before); }
+    var k: u32 = 0;
+    for (k < p.count) {
+        val res_kept: res[usize, A.Error] = vector.push[Constraint](?before, p.operands[k].constraint);
+        if (sel res_kept.err) { ret res[bool, A.Error].err{res_kept.err}; }
+        k = k + 1;
+    }
+
+    for {
+        val last: u32 = unsettled(p, it);
+        if (last == NO_NAME || !demoted(p, last)) {
+            k = 0;
+            for (k < p.count) {
+                p.operands[k].constraint = before.data[k];
+                k                        = k + 1;
+            }
+            ret res[bool, A.Error].ok{false};
+        }
+        val res_read: res[err[diagnostic.Diagnostic], A.Error] = probed(p, it, index, opt[Asked].none{});
+        if (sel res_read.err)                                              { ret res[bool, A.Error].err{res_read.err}; }
+        if (sel res_read.ok.ok)                                            { brk; }
+        if (named_at(p, it, res_read.ok.err.span.start.offset) != NO_NAME) { ret res[bool, A.Error].ok{true}; }
+    }
+
+    k = 0;
+    for (k < p.count) {
+        val moved: Constraint = p.operands[k].constraint;
+        p.operands[k].constraint = before.data[k];
+        val res_read: res[err[diagnostic.Diagnostic], A.Error] = probed(p, it, index, opt[Asked].none{});
+        if (sel res_read.err)    { ret res[bool, A.Error].err{res_read.err}; }
+        if (sel res_read.ok.err) { p.operands[k].constraint = moved; }
+        k = k + 1;
+    }
+    ret res[bool, A.Error].ok{true};
 }
 
 # the operand of the last name of statement `it` whose chosen place is not yet memory, NO_NAME for none
@@ -1532,13 +1709,14 @@ pub fun parse(a: *A.Allocator, text: View, origin: diagnostic.Position, s: *set.
     for (whole && i < p.items.len::u32) {
         if (p.items.data[i::usize].st.kind == source.INSTRUCTION) {
             val before: usize = got.len;
-            whole = check(p, i, ?got);
+            var moved:  bool  = false;
+            whole = check(p, i, ?got, ?moved);
             if (whole && got.len > before) {
                 # a chosen operand the statement refused at its place is settled at its next, and every statement read
                 # again. the first refusal for want of the selection is kept, as the place a later reading refuses
                 # the name at says nothing of what the instruction needs
                 val unmet: usize = first_unmet(?got, before);
-                if (demoted(p)) {
+                if (moved) {
                     if (unmet < got.len && !keeps(?kept, i)) {
                         whole                    = held(vector.push[Kept](?kept, Kept{statement: i, refusal: got.data[unmet]}));
                         got.data[unmet].requires = requirement.NO_ALTERNATIVES;
@@ -1632,12 +1810,11 @@ fun first_place(c: Constraint) Constraint {
     ret Constraint.memory{};
 }
 
-# the operand a probe refused last settled at the place its choice tries after the one it is at, false when it is no
-# chosen operand or has no place left: from registers, the largest part of them a row of the statement admits, then
+# operand `k` settled at the place its choice tries after the one it is at, false when it is no chosen operand or has
+# no place left: from registers, the largest part of them a row of the statement admits, then
 # memory
-fun demoted(p: *Parsed) bool {
-    if (p.refused >= p.count) { ret false; }
-    val k:     u32        = p.refused;
+fun demoted(p: *Parsed, k: u32) bool {
+    if (k >= p.count) { ret false; }
     val given: Constraint = p.choices[k];
     if (!(sel given.chosen)) { ret false; }
     val now: Constraint = p.operands[k].constraint;
@@ -1853,9 +2030,9 @@ fun branches(p: *Parsed) bool {
 # the footprint of instruction statement `index` added to `fp`, through `scratch`, its configuration carried in `cfg`
 fun add_instruction(p: *Parsed, index: u32, fp: *footprint.Footprint, scratch: *footprint.Footprint, cfg: *config.Configured, f: *Flow, stack: *effect.Stack) res[query.Answer[bool], A.Error] {
     val it:       *Item                                    = ?p.items.data[index::usize];
-    var g:        Reading                                  = Reading{p: p, item: it, index: index, locations: nil, b: nil, numbered: nil, spelled: nil, named: nil, failed: opt[build_refusal.Refusal].none{}};
-    var ex:       relax.Expansion;
-    val res_read: res[err[diagnostic.Diagnostic], A.Error] = read_statement(?g, it.view, ?p.modes, ?ex);
+    var g:        Reading                                  = Reading{p: p, item: it, index: index, locations: nil, asked: opt[Asked].none{}, b: nil, numbered: nil, spelled: nil, named: nil, failed: opt[build_refusal.Refusal].none{}};
+    val ex:       *relax.Expansion                         = ?p.heard;
+    val res_read: res[err[diagnostic.Diagnostic], A.Error] = read_statement(?g, it.view, ?p.modes, ex);
     if (sel res_read.err)    { ret res[query.Answer[bool], A.Error].err{res_read.err}; }
     if (sel res_read.ok.err) { ret res[query.Answer[bool], A.Error].ok{query.Answer[bool].undecided{query.Undecided.opaque{}}}; }
     val words: usize = fp.reads.len;
@@ -1891,8 +2068,9 @@ fun add_instruction(p: *Parsed, index: u32, fp: *footprint.Footprint, scratch: *
         add_control(f, scratch.control, ?ex.steps[j].values[0], last);
         if (cfg.hooks != nil) {
             val e: config.Established = cfg.hooks.establish(r, held_, cfg.state);
-            if (sel e.sets)      { cfg.state = opt[config.State].some{e.sets}; }
-            if (sel e.undecided) { cfg.state = opt[config.State].none{}; }
+            if (sel e.sets)                                                      { cfg.state = opt[config.State].some{e.sets}; }
+            if (sel e.undecided)                                                 { cfg.state = opt[config.State].none{}; }
+            if (scratch.control.transfer == effect.CALL && !cfg.hooks.preserved) { cfg.state = opt[config.State].none{}; }
         }
         j = j + 1;
     }
@@ -1911,9 +2089,9 @@ pub fun written(b: *Block, k: u32) res[bool, A.Error] {
         i = i + 1;
         if (it.st.kind == source.DIRECTIVE && !it.switched)        { ret res[bool, A.Error].ok{true}; }
         if (it.st.kind != source.INSTRUCTION || it.names.len == 0) { cnt; }
-        var g:        Reading                                  = Reading{p: p, item: it, index: i - 1, locations: nil, b: nil, numbered: nil, spelled: nil, named: nil, failed: opt[build_refusal.Refusal].none{}};
-        var ex:       relax.Expansion;
-        val res_read: res[err[diagnostic.Diagnostic], A.Error] = read_statement(?g, it.view, ?p.modes, ?ex);
+        var g:        Reading                                  = Reading{p: p, item: it, index: i - 1, locations: nil, asked: opt[Asked].none{}, b: nil, numbered: nil, spelled: nil, named: nil, failed: opt[build_refusal.Refusal].none{}};
+        val ex:       *relax.Expansion                         = ?p.heard;
+        val res_read: res[err[diagnostic.Diagnostic], A.Error] = read_statement(?g, it.view, ?p.modes, ex);
         if (sel res_read.err)    { ret res[bool, A.Error].err{res_read.err}; }
         if (sel res_read.ok.err) { ret res[bool, A.Error].ok{true}; }
         var j: u32 = 0;
@@ -1933,6 +2111,37 @@ pub fun written(b: *Block, k: u32) res[bool, A.Error] {
         }
     }
     ret res[bool, A.Error].ok{false};
+}
+
+# whether block `b` takes the address `at` for its memory operand `k`: whether each statement that names the operand has
+# a row that holds the address, its base and its displacement as they are, with every other operand anywhere its
+# constraint admits. `encode` refuses a block given an address this answers false for, so a consumer whose address does
+# not fit forms it in a register first and asks nothing more, as a row takes every base alone. false for an operand
+# placed elsewhere than in memory, or a location that is not memory
+pub fun admits(b: *Block, k: u32, at: Location) res[bool, A.Error] {
+    val p: *Parsed = b.parsed::*Parsed;
+    if (k >= p.count || !sel p.operands[k].constraint.memory || !sel at.memory) { ret res[bool, A.Error].ok{false}; }
+    val asked: opt[Asked] = opt[Asked].some{Asked{operand: k, at: ?at}};
+    var i:     u32        = 0;
+    for (i < p.items.len::u32) {
+        val it: *Item = ?p.items.data[i::usize];
+        i = i + 1;
+        if (it.st.kind != source.INSTRUCTION || !names(p, it, k)) { cnt; }
+        val res_read: res[err[diagnostic.Diagnostic], A.Error] = probed(p, it, i - 1, asked);
+        if (sel res_read.err)    { ret res[bool, A.Error].err{res_read.err}; }
+        if (sel res_read.ok.err) { ret res[bool, A.Error].ok{false}; }
+    }
+    ret res[bool, A.Error].ok{true};
+}
+
+# whether statement `it` names operand `k`
+fun names(p: *Parsed, it: *Item, k: u32) bool {
+    var i: u32 = 0;
+    for (i < it.names.len) {
+        if (p.names.data[(it.names.first + i)::usize].operand == k) { ret true; }
+        i = i + 1;
+    }
+    ret false;
 }
 
 # whether row `r` writes or may write memory, through a memory operand or an access its effect states
@@ -1958,7 +2167,7 @@ fun writes_memory(r: *row.Row) bool {
 # the name value `k` of step `step` of the statement read last was read from, none for a value its text spells
 fun slot_name(p: *Parsed, item: *Item, step: u32, k: u32) opt[*Name] {
     var at: usize = p.spans[(step * operand.MAX_OPERANDS + k)::usize];
-    for (at < p.len && read.is_blank(p.text[at])) {
+    for (at < p.len && read.is_blank(item.st.text[at])) {
         at = at + 1;
     }
     ret name_at(p, item, at);
@@ -2213,12 +2422,36 @@ fun encode_datum(g: *Reading, it: *Item) err[build_refusal.Refusal] {
     ret err[build_refusal.Refusal].ok{};
 }
 
-# instruction statement `it` read with every name its location and written at the cursor under the builder's context,
-# how many instructions it wrote into `count`
-fun encode_instruction(g: *Reading, it: *Item, count: *u32) err[build_refusal.Refusal] {
+# the symbolic operands of the instructions `ex` of a statement about to be written at the cursor, their symbols labels of
+# the builder, kept in `out`
+fun referred(g: *Reading, ex: *relax.Expansion, places: *Places, out: *vector.Vector[Reference]) err[build_refusal.Refusal] {
+    var i: u32 = 0;
+    for (i < ex.count) {
+        val step: *relax.Emitted = ?ex.steps[i];
+        var k:    u32            = 0;
+        for (k < step.row.operands.len) {
+            val opt_symbol: opt[operand.Symbol] = operand.symbol_of(?step.values[k]);
+            if (sel opt_symbol.some) {
+                val res_at: res[u32, build_refusal.Refusal] = bound_at(g, core_syntax.HERE, places);
+                if (sel res_at.err) { ret err[build_refusal.Refusal].err{res_at.err}; }
+                var made: Reference = Reference{at: res_at.ok, step: i, operand: k::u8, symbol: opt_symbol.some};
+                if (made.symbol.fixup == operand.NO_FIXUP) { made.symbol.fixup = operand.value_fixup(?step.row.operands.at[k], ?step.values[k]); }
+                val res_pushed: res[usize, A.Error] = vector.push[Reference](out, made);
+                if (sel res_pushed.err) { ret refused(field.MEMORY); }
+            }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    ret err[build_refusal.Refusal].ok{};
+}
+
+# the reader's instruction statement read with every name its location and written at the cursor under the builder's context,
+# how many instructions it wrote into `count` and its symbolic operands into `out` where it is not nil
+fun encode_instruction(g: *Reading, count: *u32, out: *Encoded) err[build_refusal.Refusal] {
     vector.truncate[View](g.named, 0);
-    var ex:       relax.Expansion;
-    val res_read: res[err[diagnostic.Diagnostic], A.Error] = read_statement(g, build_trait.view(g.b), build.modes_of(g.b), ?ex);
+    val ex:       *relax.Expansion                         = ?g.p.heard;
+    val res_read: res[err[diagnostic.Diagnostic], A.Error] = read_statement(g, build_trait.view(g.b), build.modes_of(g.b), ex);
     if (sel res_read.err) { ret refused(field.MEMORY); }
     if (sel res_read.ok.err) {
         if (sel g.failed.some) { ret err[build_refusal.Refusal].err{g.failed.some}; }
@@ -2235,8 +2468,12 @@ fun encode_instruction(g: *Reading, it: *Item, count: *u32) err[build_refusal.Re
         }
         i = i + 1;
     }
+    if (out != nil) {
+        val err_kept: err[build_refusal.Refusal] = referred(g, ex, ?places, ?out.references);
+        if (sel err_kept.err) { ret err_kept; }
+    }
     @count = ex.count;
-    ret build_emit.expansion(g.b, ?ex);
+    ret build_emit.expansion(g.b, ex);
 }
 
 # the context statement `it` is written under: the one the builder writes under as the encode enters, `entered`, where
@@ -2246,20 +2483,20 @@ fun view_of(p: *Parsed, it: *Item, entered: *state.Context) *state.Context {
     ret it.view;
 }
 
-# whether a statement of block `b` is read at another state than the block starts at, as x86 code after `.code32`
+# whether a directive of block `b` puts statements at another state, as x86's `.code32`. the state an instruction
+# enters, as `smstart sm`, is not one, as the block's code leaves it as it runs
 pub fun switches(b: *Block) bool {
     val p: *Parsed = b.parsed::*Parsed;
-    ret p.views.len > 0;
+    ret p.switched;
 }
 
 # block `blk` written through the builder at its cursor, under the context the builder writes under, each operand at
 # its location in `locations`: a location outside its operand's constraint is refused before anything is written, and
 # the block read again with each name its location, so a row, an alias or a sequence is chosen as the assembler chooses
 # it for that text. its numbered labels are labels of the builder no other block or function names, and a symbol a
-# location or the text names is relocated as any operand's. `uses`, when not nil, takes each instruction that names an
-# operand, up to the first data directive, whose bytes no count of instructions follows. `steps`, when not nil, takes
-# how many instructions the block wrote, each one the set decodes, or UNCOUNTED where a data directive stops the count
-pub fun encode(blk: *Block, locations: Locations, b: *build_state.Builder, uses: *vector.Vector[Use], steps: *u32) err[build_refusal.Refusal] {
+# location or the text names is relocated as any operand's. `out`, when not nil and made by `encoded_init`, takes what it
+# wrote
+pub fun encode(blk: *Block, locations: Locations, b: *build_state.Builder, out: *Encoded) err[build_refusal.Refusal] {
     val p: *Parsed = blk.parsed::*Parsed;
     if (locations.len != p.count)       { ret refused(LOCATIONS); }
     if (build.format_of(b) != p.format) { ret refused(FORMAT); }
@@ -2271,7 +2508,7 @@ pub fun encode(blk: *Block, locations: Locations, b: *build_state.Builder, uses:
     var numbered: vector.Vector[Numbered]    = vector.init[Numbered](p.a);
     var spelled:  vector.Vector[u8]          = vector.init[u8](p.a);
     var named:    vector.Vector[View]        = vector.init[View](p.a);
-    var g:        Reading                    = Reading{p: p, item: nil, index: 0, locations: locations.at, b: b, numbered: ?numbered, spelled: ?spelled, named: ?named, failed: opt[build_refusal.Refusal].none{}};
+    var g:        Reading                    = Reading{p: p, item: nil, index: 0, locations: locations.at, asked: opt[Asked].none{}, b: b, numbered: ?numbered, spelled: ?spelled, named: ?named, failed: opt[build_refusal.Refusal].none{}};
     var err_done: err[build_refusal.Refusal] = err[build_refusal.Refusal].ok{};
     var written:  u32                        = 0;
     var whole:    bool                       = true;
@@ -2297,11 +2534,11 @@ pub fun encode(blk: *Block, locations: Locations, b: *build_state.Builder, uses:
         }
         if (it.st.kind == source.INSTRUCTION) {
             var count: u32 = 0;
-            err_done = encode_instruction(?g, it, ?count);
+            err_done = encode_instruction(?g, ?count, out);
             var n: u32 = 0;
-            for (uses != nil && whole && sel err_done.ok && n < it.names.len) {
+            for (out != nil && whole && sel err_done.ok && n < it.names.len) {
                 val used:       Use                 = Use{step: written, operand: p.names.data[(it.names.first + n)::usize].operand};
-                val res_pushed: res[usize, A.Error] = vector.push[Use](uses, used);
+                val res_pushed: res[usize, A.Error] = vector.push[Use](?out.uses, used);
                 if (sel res_pushed.err) { err_done = refused(field.MEMORY); }
                 n = n + 1;
             }
@@ -2309,9 +2546,9 @@ pub fun encode(blk: *Block, locations: Locations, b: *build_state.Builder, uses:
         }
         i = i + 1;
     }
-    if (steps != nil) {
-        @steps = written;
-        if (!whole) { @steps = UNCOUNTED; }
+    if (out != nil) {
+        out.steps = written;
+        if (!whole) { out.steps = UNCOUNTED; }
     }
     if (sel err_done.ok && build_trait.view(b) != entered) { err_done = build_emit.under(b, entered); }
     vector.dnit[Numbered](?numbered);

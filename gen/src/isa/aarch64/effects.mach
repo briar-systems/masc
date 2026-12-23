@@ -12,12 +12,13 @@
 #                           [conditional=yes] [arg=<rule>]
 #     its transfer of control, a trap's `returns` whether its handler resumes at the next instruction (gen.control), and
 #     `arg` the operand holding the target
-#   memory <instruction> | role=<read|write|read-write> base=<rule> [forming=<rules>] [governor=<rule>]
+#   memory <instruction> | role=<read|write|read-write|may-write> base=<rule> [forming=<rules>] [governor=<rule>]
 #                          [count=<unstated|rule>] width=<width> | by=<fields> <bits>=<width> ...
 #     one access through the address its base operand holds, the further operands that form the address, the predicate
 #     governing which elements it touches, how many elements of the width it covers where that is not one (an operand's
 #     value, or `unstated` for a count no operand states, as a gather's active elements), and the width in bits,
-#     `<fixed>+<per>*<slot>` for one that scales with a slot, or by the bits of the fields the rows fix
+#     `<fixed>+<per>*<slot>` for one that scales with a slot, or by the bits of the fields the rows fix. `may-write` is
+#     a write that may leave its bytes as they were, as a store-exclusive that fails, and a governed write is one too
 #   offset <instruction> | to=<rule> from=<rule> [by=<rule>] [negated=yes] [shift=<rule> step=<bits>]
 #     the value it writes as the value it reads plus an immediate (gen.relation)
 #   latency <instruction> | <one|few|many|serial>
@@ -64,6 +65,7 @@ pub val BAD_TARGET:   str = "effects target is not direct, indirect or untargete
 pub val BAD_LATENCY:  str = "effects latency is not one, few, many or serial";
 pub val BAD_WIDTH:    str = "effects width is not bits or bits plus bits per slot";
 pub val TWICE:        str = "effects instruction states one kind of fact twice";
+pub val UNUSED:       str = "effects line names an instruction no row is of";
 
 # a width in bits: fixed plus per times the multiplier of the slot named `slot`, nil for none
 pub rec Width {
@@ -111,6 +113,8 @@ pub rec Access {
 # controlled: whether it transfers control as transfer, target, conditional and arg state
 # offsets:    the values it writes as the values it reads plus a number
 # latency:    its latency class, timed once a latency line is read
+# fact:       its first line, for the refusal of an effect no row takes
+# used:       whether a row took it
 pub rec Effect {
     flags_read:    bool;
     flags_written: bool;
@@ -127,6 +131,8 @@ pub rec Effect {
     offsets:       vector.Vector[relation.Stated];
     timed:         bool;
     latency:       effect.Latency;
+    fact:          *topic.Fact;
+    used:          bool;
 }
 
 # an order fact of the instructions its key names, an instruction or a group by its last name (gen.order)
@@ -154,8 +160,8 @@ fun refused(l: *topic.Line, message: str, subject: str) res[Effects, diag.Refusa
     ret res[Effects, diag.Refusal].err{topic.refuse(l.fact, message, subject)};
 }
 
-# the effect of instruction `name`, made when there is none
-fun effect_of(a: *A.Allocator, out: *Effects, name: str) res[*Effect, A.Error] {
+# the effect of instruction `name`, made at line `fact` when there is none
+fun effect_of(a: *A.Allocator, out: *Effects, name: str, fact: *topic.Fact) res[*Effect, A.Error] {
     val opt_name_entry: opt[*u32] = map.get[str, u32](?out.by, ?name);
     if (sel opt_name_entry.some) { ret res[*Effect, A.Error].ok{?out.effects.data[@opt_name_entry.some]}; }
     val e: Effect = Effect{
@@ -174,6 +180,8 @@ fun effect_of(a: *A.Allocator, out: *Effects, name: str) res[*Effect, A.Error] {
         offsets:       vector.init[relation.Stated](a),
         timed:         false,
         latency:       effect.ONE,
+        fact:          fact,
+        used:          false,
     };
     val at: u32 = out.effects.len::u32;
     if (!pushed(vector.push[Effect](?out.effects, e))) { ret res[*Effect, A.Error].err{A.Error.exhausted{}}; }
@@ -250,6 +258,36 @@ fun patterned(word: str) usize {
     ret i;
 }
 
+val ACCESS_WORDS:   [6]str = [6]str{"role", "base", "forming", "governor", "count", "by"};
+val CONTROL_WORDS:  [5]str = [5]str{"transfer", "returns", "target", "conditional", "arg"};
+val IMPLICIT_WORDS: [2]str = [2]str{"read", "written"};
+
+# the words of memory line `l`: those of ACCESS_WORDS, and by `by` a width per bit pattern, or else one `width`
+fun access_words(l: *topic.Line) err[diag.Refusal] {
+    val opt_by: opt[str] = topic.value(?l.ws, "by");
+    var names:  [7]str;
+    var count:  usize    = 0;
+    for (count < 6) {
+        names[count] = ACCESS_WORDS[count];
+        count        = count + 1;
+    }
+    if (sel opt_by.none) {
+        names[count] = "width";
+        ret topic.known(l, ?names[0], count + 1);
+    }
+
+    # a pattern is no fixed name, so each other word is held to the names on its own
+    var i: usize = 0;
+    for (i < l.ws.len) {
+        if (patterned(l.ws.data[i]) == 0) {
+            val err_word: err[diag.Refusal] = topic.admit(l.fact, ?l.ws, i, i + 1, ?names[0], count, nil, 0);
+            if (sel err_word.err) { ret err_word; }
+        }
+        i = i + 1;
+    }
+    ret topic.repeats(l.fact, ?l.ws, 0, l.ws.len);
+}
+
 fun access_line(a: *A.Allocator, l: *topic.Line, e: *Effect) err[diag.Refusal] {
     var x: Access = Access{
         role:     operand.READ,
@@ -261,12 +299,19 @@ fun access_line(a: *A.Allocator, l: *topic.Line, e: *Effect) err[diag.Refusal] {
         fields:   vector.init[str](a),
         widths:   vector.init[Patterned](a),
     };
+    val err_words: err[diag.Refusal] = access_words(l);
+    if (sel err_words.err) { ret err_words; }
     var role:       str               = nil;
     val err_needed: err[diag.Refusal] = topic.needed(l, "role", ?role);
     if (sel err_needed.err) { ret err_needed; }
-    val opt_role_named: opt[operand.Role] = role_named(role);
-    if (sel opt_role_named.none) { ret topic.reject(l, BAD_ROLE, role); }
-    x.role = opt_role_named.some;
+
+    # only an access may leave what it writes, a flag or register that keeps its value reads it
+    if (str_equals(role, "may-write")) { x.role = operand.MAY_WRITE; }
+    or {
+        val opt_role_named: opt[operand.Role] = role_named(role);
+        if (sel opt_role_named.none) { ret topic.reject(l, BAD_ROLE, role); }
+        x.role = opt_role_named.some;
+    }
     val err_based: err[diag.Refusal] = topic.needed(l, "base", ?x.base);
     if (sel err_based.err) { ret err_based; }
     val opt_forming: opt[str] = topic.value(?l.ws, "forming");
@@ -320,6 +365,8 @@ fun access_line(a: *A.Allocator, l: *topic.Line, e: *Effect) err[diag.Refusal] {
 
 fun control_line(l: *topic.Line, e: *Effect) err[diag.Refusal] {
     if (e.controlled) { ret topic.reject(l, TWICE, l.key.data[1]); }
+    val err_words: err[diag.Refusal] = topic.known(l, ?CONTROL_WORDS[0], 5);
+    if (sel err_words.err) { ret err_words; }
     var transfer:   str               = nil;
     var target:     str               = nil;
     val err_needed: err[diag.Refusal] = topic.needed(l, "transfer", ?transfer);
@@ -337,8 +384,9 @@ fun control_line(l: *topic.Line, e: *Effect) err[diag.Refusal] {
     or (str_equals(target, "indirect"))   { e.target = effect.INDIRECT; }
     or (str_equals(target, "untargeted")) { e.target = effect.UNTARGETED; }
     or                                    { ret topic.reject(l, BAD_TARGET, target); }
-    val conditional: str = topic.optional(l, "conditional", "no");
-    e.conditional = str_equals(conditional, "yes");
+    val res_cond: res[bool, diag.Refusal] = topic.yes(l, "conditional", false);
+    if (sel res_cond.err) { ret err[diag.Refusal].err{res_cond.err}; }
+    e.conditional = res_cond.ok;
     e.arg         = topic.optional(l, "arg", nil);
     e.controlled  = true;
     ret err[diag.Refusal].ok{};
@@ -383,7 +431,7 @@ pub fun read(a: *A.Allocator, tree: *source.Tree) res[Effects, diag.Refusal] {
             i = i + 1;
             cnt;
         }
-        val res_made: res[*Effect, A.Error] = effect_of(a, ?out, l.key.data[1]);
+        val res_made: res[*Effect, A.Error] = effect_of(a, ?out, l.key.data[1], l.fact);
         if (sel res_made.err) { ret refused(?l, diag.MEMORY, nil); }
         val e:        *Effect           = res_made.ok;
         var err_done: err[diag.Refusal] = err[diag.Refusal].ok{};
@@ -399,6 +447,8 @@ pub fun read(a: *A.Allocator, tree: *source.Tree) res[Effects, diag.Refusal] {
         }
         or (topic.is(?l, "implicit", 2)) {
             if (e.implied) { ret refused(?l, TWICE, l.key.data[1]); }
+            val err_words: err[diag.Refusal] = topic.known(?l, ?IMPLICIT_WORDS[0], 2);
+            if (sel err_words.err) { ret res[Effects, diag.Refusal].err{err_words.err}; }
             val opt_value:         opt[str] = topic.value(?l.ws, "read");
             val opt_value_written: opt[str] = topic.value(?l.ws, "written");
             if (sel opt_value.some && !list(a, opt_value.some, ?e.read))                    { ret refused(?l, diag.MEMORY, nil); }
@@ -431,9 +481,23 @@ pub fun read(a: *A.Allocator, tree: *source.Tree) res[Effects, diag.Refusal] {
     ret res[Effects, diag.Refusal].ok{out};
 }
 
-# the effect of instruction `name`, none when the topic states none
+# the effect of instruction `name`, marked used, none when the topic states none
 pub fun of(e: *Effects, name: str) opt[*Effect] {
-    val opt_name_entry: opt[*u32] = map.get[str, u32](?e.by, ?name);
+    var key:            str       = name;
+    val opt_name_entry: opt[*u32] = map.get[str, u32](?e.by, ?key);
     if (sel opt_name_entry.none) { ret opt[*Effect].none{}; }
-    ret opt[*Effect].some{?e.effects.data[@opt_name_entry.some]};
+    val x: *Effect = ?e.effects.data[@opt_name_entry.some];
+    x.used = true;
+    ret opt[*Effect].some{x};
+}
+
+# the refusal of the first instruction's effect no row took, ok when every one was
+pub fun unread(e: *Effects) err[diag.Refusal] {
+    var i: usize = 0;
+    for (i < e.effects.len) {
+        val x: *Effect = ?e.effects.data[i];
+        if (!x.used) { ret err[diag.Refusal].err{topic.refuse(x.fact, UNUSED, x.fact.key)}; }
+        i = i + 1;
+    }
+    ret err[diag.Refusal].ok{};
 }

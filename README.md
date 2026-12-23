@@ -9,9 +9,11 @@
 
 masc owns instruction sets: their registers, encodings, extensions, assembly
 syntax and the effects of each instruction. It reads assembly text and writes
-relocatable objects, disassembles any object back into text that assembles to
-the same bytes, and gives compilers an instruction-level API so code
-generation and inline assembly never go through text.
+relocatable objects, disassembles objects back into text that assembles to the
+same bytes, and gives compilers an instruction-level API so code generation and
+inline assembly never go through text. A relocatable WebAssembly object is the
+one kind it does not disassemble, since the WebAssembly text format has no syntax
+for symbols and relocations.
 
 It covers x86-64 and 32-bit x86, AArch64, RISC-V, and the typed instruction
 streams of SPIR-V and WebAssembly, including the WebAssembly text format in
