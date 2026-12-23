@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-22
+
+### Fixed
+
+- The constant-time walk follows a register copied by a bitwise or, or exclusive or, with zero, as AArch64's `mov x19, x8` is encoded. It took the copy for an unknown address, so it refused correct functions that return a record of secret and public fields by reference and make a call, such as SHA-256's `secret_init` in mach-crypto built without optimization for AArch64. New in 0.10.0.
+
 ## [0.10.0] - 2026-12-22
 
 masc 0.10.0 comes out of a review of the whole assembler library and its program. It fixes assembly that was encoded wrongly or refused, disassembly that did not read back, and gaps in the constant-time walk, and it moves to std 11 and mink 0.11.0. The library's API changes in the places listed first. Some source that used to assemble, and some code the walk used to pass, is now refused. `mach` stays `^8`.

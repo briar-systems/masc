@@ -20,6 +20,7 @@ Uses types from [`masc.codec`](../codec.md), [`masc.core.config`](../core/config
 | [`rebase`](#rebase) | the extent of `length` bytes at `offset` off the value register row `row` holds under `p`: off the stack pointer's value on entry when the walk knows the row's offset from it, else off that version of the row's value |
 | [`value_of`](#value_of) | the value register row `row` holds under `p`: a register reading zero holds the number 0, and one the walk knows no offset of is its own version's value at offset 0 |
 | [`realigned`](#realigned) | the aligned origin `ins` leaves in the register relation `rel` writes, its bytes `b`, into `w.moved`: a bitwise and, as wide as the stack pointer, of a register holding the stack pointer's value on entry plus the aligned origin's offset by minus its alignment, an immediate or a register holding that number, which rounds that value down to a multiple of the alignment |
+| [`copied_row`](#copied_row) | the row of the register whose whole value relation `rel` of `ins`, stating bytes, copies under `p`: the one register a bitwise or, or exclusive or, reads beside another holding the number 0, as aarch64's `mov x19, x8`, an `orr` with xzr |
 | [`self_constant`](#self_constant) | the register a relation `rel` of `ins` writes into `w.derived` as public where it writes a constant independent of what it reads because `from` and `with` name the same register, as `pxor x, x`, `sub r, r` or `pcmpeqd x, x` |
 | [`derive`](#derive) | row `row` into `w.derived` as written from inputs of which any is secret when `secret` is, one a relation and the stack's delta both write taking either's |
 | [`written_secret`](#written_secret) | whether register row `row` the instruction walked writes takes secrecy of its own: its inputs' where `w.derived` holds it, else `value`, whether anything the instruction reads is secret |
@@ -133,6 +134,16 @@ the aligned origin `ins` leaves in the register relation `rel` writes, its bytes
 stack pointer, of a register holding the stack pointer's value on entry plus the aligned origin's offset by minus its
 alignment, an immediate or a register holding that number, which rounds that value down to a multiple of the
 alignment. any other relation stating bytes moves no value
+
+### copied_row
+
+```mach
+pub fun copied_row(w: *Walk, p: *Point, ins: *masc.codec.Decoded, rel: *masc.core.effect.Relation) opt[u32]
+```
+
+the row of the register whose whole value relation `rel` of `ins`, stating bytes, copies under `p`: the one register a
+bitwise or, or exclusive or, reads beside another holding the number 0, as aarch64's `mov x19, x8`, an `orr` with xzr.
+none where the relation does not hold, the copied register is shifted, or either end is narrower than the stack pointer
 
 ### self_constant
 
