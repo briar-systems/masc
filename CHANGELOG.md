@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The constant-time walk accepts a call, declassify point or seed on a side a decided jump never takes, where it refused the function. Unoptimised riscv64 code of a branch on a constant holds one. A point nothing leads to, or within an instruction, is still refused (#828).
+
 ## [0.10.3] - 2026-12-23
 
 ### Changed
