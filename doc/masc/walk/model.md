@@ -449,6 +449,8 @@ pub rec Walk {
     low:      usize;
     heads:    std.collections.vector.Vector[u32];
     fell:     std.collections.vector.Vector[usize];
+    missed:   std.collections.vector.Vector[usize];
+    idle:     std.collections.vector.Vector[u64];
     next:     usize;
     pre:      Point;
     named:    std.collections.vector.Vector[u64];
@@ -533,6 +535,8 @@ the walk's storage
 | `low` | `usize` | no offset below it is queued |
 | `heads` | `std.collections.vector.Vector[u32]` | the instruction start of the run each one THROUGH holds was last walked in |
 | `fell` | `std.collections.vector.Vector[usize]` | the instruction each one THROUGH holds was last fallen into from |
+| `missed` | `std.collections.vector.Vector[usize]` | where the sides decided jumps did not take start, which another path may reach still |
+| `idle` | `std.collections.vector.Vector[u64]` | the instruction starts no path reaches that such a side leads to, one bit per offset, made once the walk is at its fixed point |
 | `next` | `usize` | the instruction the instruction walked falls into within its run, NO_OFFSET for none |
 | `pre` | `Point` | the state where the instruction walked starts, filled only where a seed or declassify point after it reads it |
 | `named` | `std.collections.vector.Vector[u64]` | the rows the operands of the instruction walked name, one bit per row |
