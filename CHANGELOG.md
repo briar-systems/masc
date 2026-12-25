@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.5] - 2026-12-25
+
+### Changed
+
+- masc requires std `^11.10.0` and mink `^0.11.4`.
+
 ## [0.10.4] - 2026-12-24
 
 ### Changed
