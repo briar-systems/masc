@@ -34,6 +34,7 @@ Uses types from [`masc.core.requirement`](../../core/requirement.md).
 | [`Member`](#member) | `rec` | what one member of the record a slot's type is must be, a pointer slot's being the record it points to |
 | [`Typed`](#typed) | `rec` | one type a typed row's data operand or its result may be, or point to, and what a use of it needs |
 | [`Presence`](#presence) | `rec` | an optional operand a call passes exactly when an enumerant operand holds one value, as a subgroup operation's ClusterSize follows its ClusteredReduce, which the grammar does not state, since the enumerant brings no params, or one every call passes, as a cooperative matrix load's Stride, which every memory layout reads |
+| [`Composite`](#composite) | `rec` | the version from which a row takes a composite other than a vector, a structure, array, matrix or cooperative matrix, which the specification states in its prose and the grammar does not, as a select's objects are |
 | [`Imaged`](#imaged) | `rec` | what an image instruction holds its image and its Image Operands to, which spir-v's image instructions and the vulkan environment state and the grammar does not |
 | [`Executes`](#executes) | `rec` | the execution models an instruction executes in, which the specification states in its prose and the grammar does not, as the derivatives and the implicit-lod forms execute in Fragment |
 | [`Part`](#part) | `rec` | what one operand of the type instruction of a handle slot must be, its operands numbered as that instruction's row numbers them, as the Rows of the right matrix of a multiply are the Columns of the left |
@@ -279,6 +280,26 @@ one every call passes, as a cooperative matrix load's Stride, which every memory
 | `constant` | `bool` | whether it must be a constant |
 | `why` | `str` | why every call passes it, for a refusal to quote, nil where a value brings it |
 
+### Composite
+
+```mach
+pub rec Composite {
+    since:  masc.core.requirement.Id;
+    scalar: u8;
+    why:    str;
+}
+```
+
+the version from which a row takes a composite other than a vector, a structure, array, matrix or cooperative matrix,
+which the specification states in its prose and the grammar does not, as a select's objects are. before it, the row's
+result and the operands its forms give the result's type are none
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `since` | `masc.core.requirement.Id` | the version |
+| `scalar` | `u8` | the row operand that is a scalar in a call with one, as a select's Condition |
+| `why` | `str` | the rule, for a refusal to quote |
+
 ### Imaged
 
 ```mach
@@ -388,6 +409,7 @@ pub rec Typing {
     parts:     *Part;
     parted:    u32;
     present:   Presence;
+    composite: *Composite;
     image:     Imaged;
     executes:  Executes;
     withdrawn: str;
@@ -409,6 +431,7 @@ the forms, typed types, type parts and image rules of one row
 | `parts` | `*Part` | what parts of its handle slots' types must be |
 | `parted` | `u32` | how many parts |
 | `present` | `Presence` | its optional operand an enumerant value brings |
+| `composite` | `*Composite` | from which version it takes a composite other than a vector, nil for a row no such rule holds |
 | `image` | `Imaged` | what it holds its image and Image Operands to |
 | `executes` | `Executes` | the execution models it executes in |
 | `withdrawn` | `str` | why no environment admits it, which a refusal quotes, nil where one may |
