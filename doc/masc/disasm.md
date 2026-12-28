@@ -125,6 +125,8 @@ format builds where the dialect's text states one
 | `FORMS` | `val` | [`masc.disasm.api.FORMS`](disasm/api.md#constants) |  |
 | `Options` | `rec` | [`masc.disasm.api.Options`](disasm/api.md#options) | what a disassembly is asked for |
 | `unwritten` | `fun` | [`masc.disasm.symbols.unwritten`](disasm/symbols.md#unwritten) | the traits of object `o` that its text in set `s` does not state, which the caller gives the assembler again, as the abi row and the trait rows `build.traits` and `build.state` take |
+| `unwritten_facts` | `fun` | [`masc.disasm.symbols.unwritten_facts`](disasm/symbols.md#unwritten_facts) | the facts of object `o` that its text in the dialect `d` does not state, appended to `out` a row for each kind the object holds, in the dialect's order, and one for all of no kind it names |
+| `Left` | `rec` | [`masc.disasm.symbols.Left`](disasm/symbols.md#left) | how many facts of a kind an object holds that its text does not state |
 | `unwritten_directive` | `fun` | [`masc.disasm.sections.unwritten_directive`](disasm/sections.md#unwritten_directive) | whether the text states nothing of the link directive `w`, as a library to link or an export, which only a warning has a section for |
 | `File` | `rec` | [`masc.disasm.api.File`](disasm/api.md#file) | an object file loaded whole through the format registry and read into mink's neutral model, which may borrow from the loaded file |
 

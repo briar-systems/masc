@@ -6,7 +6,11 @@ the symbol declarations of a disassembly, and the link directives it does not st
 
 Source: [`src/disasm/symbols.mach`](../../../src/disasm/symbols.mach)
 
-Uses types from [`masc.core.set`](../core/set.md).
+Uses types from [`masc.core.set`](../core/set.md), [`masc.format.dialect`](../format/dialect.md).
+
+| Type | | |
+| :--- | :--- | :--- |
+| [`Left`](#left) | `rec` | how many facts of a kind an object holds that its text does not state |
 
 | Functions | |
 | :--- | :--- |
@@ -14,9 +18,28 @@ Uses types from [`masc.core.set`](../core/set.md).
 | [`unstated`](#unstated) | section `i` of the traits left out of the text, refused when a label or a relocation is in it |
 | [`significance`](#significance) | the `.addrsig` of each symbol whose address the object states significant (mink.format.significance), one of none where it states that no symbol's is, nothing where it states no significance |
 | [`declare`](#declare) | the declarations of symbol `i`: its source file, binding, visibility, type, size, and a value it is given |
+| [`unwritten_facts`](#unwritten_facts) | the facts of object `o` that its text in the dialect `d` does not state, appended to `out` a row for each kind the object holds, in the dialect's order, and one for all of no kind it names |
 | [`unwritten`](#unwritten) | the traits of object `o` that its text in set `s` does not state, which the caller gives the assembler again, as the abi row and the trait rows `build.traits` and `build.state` take |
 
 ---
+
+## Types
+
+### Left
+
+```mach
+pub rec Left {
+    kind:  *masc.format.dialect.Unstated;
+    count: u64;
+}
+```
+
+how many facts of a kind an object holds that its text does not state
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `kind` | `*masc.format.dialect.Unstated` | the kind, as the dialect names it |
+| `count` | `u64` | how many |
 
 ## Functions
 
@@ -57,6 +80,19 @@ pub fun declare(d: *Disasm, i: u32) err[mink.base.fail.Fail]
 ```
 
 the declarations of symbol `i`: its source file, binding, visibility, type, size, and a value it is given
+
+### unwritten_facts
+
+```mach
+pub fun unwritten_facts(d: *masc.format.dialect.Dialect, o: *mink.model.object.Object, out: *std.collections.vector.Vector[Left]) bool
+```
+
+the facts of object `o` that its text in the dialect `d` does not state, appended to `out` a row for each kind the
+object holds, in the dialect's order, and one for all of no kind it names. a selection is stated by its section
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | whether memory held them |
 
 ### unwritten
 

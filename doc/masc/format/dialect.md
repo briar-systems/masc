@@ -46,6 +46,8 @@ Uses types from [`masc.core.stream`](../core/stream.md).
 | [`Copies`](#copies) | `tag` | where a format holds the copies of a merged definition (mink.model.merged) |
 | [`CopySections`](#copysections) | `rec` | the sections of a format whose copies are atoms, by what they hold, each a `segment,section` name |
 | [`Leading`](#leading) | `rec` | how a dialect states a section by its leader, the first symbol in the symbol table placed in it, its attributes followed by a selection and the leader's name, as coff's `one_only, name` |
+| [`Unstated`](#unstated) | `rec` | a kind of fact the format's reader keeps of an object that the dialect's text states nothing of |
+| [`Unstateds`](#unstateds) | `rec` | the kinds of fact a dialect's text states nothing of, in the order they are told |
 | [`Dialect`](#dialect) | `rec` | the assembly dialect of a format, for one architecture or every one |
 
 | Functions | |
@@ -65,6 +67,7 @@ Uses types from [`masc.core.stream`](../core/stream.md).
 | `COFF_SECTIONS` | `Sections` | `Sections{...}` | the sections on coff, entered by the elf names, and kept whatever reaches them but as a selection states, as a linker drops only COMDATs |
 | `MACHO_COALESCED` | `str` | `"coalesced"` | the mach-o section type word of a section of coalesced definitions (mach-o/loader.h, S_COALESCED) |
 | `MACHO_COPIES` | `CopySections` | `CopySections{...}` | the sections mach-o holds coalesced definitions in, which ld64 names for each segment and its holdings |
+| `UNKNOWN_FACT` | `Unstated` | `Unstated{...}` | what a fact of a dialect that names those its text leaves out is called when it is of no kind the dialect names |
 | `ELF` | `Dialect` | `Dialect{...}` | elf: `.L` local symbol names |
 | `COFF_X86_64` | `Dialect` | `Dialect{...}` | coff for x86-64, aarch64 and arm64ec: `.L` private names, `.comm` aligned by a power of two as the gnu assembler's pe `.comm` is ("Using as", `.comm`), and sections stated by their leader |
 | `COFF_AARCH64` | `Dialect` | `Dialect{...}` |  |
@@ -376,6 +379,35 @@ by the symbol, which mink writes as the same COMDAT
 | `rule` | `*mink.model.group.Rule` | the rule whose selection the attributes are followed by, then the leader |
 | `alone` | `fun(*mink.model.section.Kind, mink.model.section.Flags, *mink.model.section.Disposition) bool` | whether the format's writer makes a section of a kind, flags and disposition a COMDAT of its own by its leader, whatever other section has its name |
 
+### Unstated
+
+```mach
+pub rec Unstated {
+    key:  u32;
+    one:  str;
+    many: str;
+}
+```
+
+a kind of fact the format's reader keeps of an object that the dialect's text states nothing of
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `key` | `u32` | the kind's key among the format's facts |
+| `one` | `str` | what one of the kind is called |
+| `many` | `str` | what several are called |
+
+### Unstateds
+
+```mach
+pub rec Unstateds {
+    at:  *Unstated;
+    len: usize;
+}
+```
+
+the kinds of fact a dialect's text states nothing of, in the order they are told
+
 ### Dialect
 
 ```mach
@@ -397,6 +429,7 @@ pub rec Dialect {
     lcomm:     Unit;
     copies:    Copies;
     sectioned: opt[u32];
+    unstated:  Unstateds;
 }
 ```
 
@@ -421,6 +454,7 @@ the assembly dialect of a format, for one architecture or every one
 | `lcomm` | `Unit` | what the alignment operand of its `.lcomm` counts |
 | `copies` | `Copies` | where its objects hold the copies of a merged definition |
 | `sectioned` | `opt[u32]` | the key of the fact by which the format's reader states that a relocation's record names its target's section and not the symbol there, the relocation's index its value, as mach-o's local records do. none for a format whose records always name a symbol |
+| `unstated` | `Unstateds` | the kinds of fact its text states nothing of, none for a dialect that does not name them |
 
 ## Functions
 
