@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.7] - 2026-12-28
+
+### Added
+
+- `flh`, `fsh`, `fmv.h.x` and `fmv.x.h` are accepted under `zfbfmin` as well, which includes them, where they needed `zfhmin` (#823).
+- A COFF `.section` takes `unique, N` after its flags or its selection, which opens it apart from the others of its name as on ELF (#817).
+
+### Changed
+
+- masc requires mink `^0.11.6`.
+- In the dialect rows `Dialect.unique` and `Dialect.leading` replace `Dialect.apart` and its tag `Apart`, and `Dialect.sectioned` is new. `asm.core.coff_header` takes the unique word and number.
+
+### Fixed
+
+- Every object masc writes disassembles to a source that assembles back to it, on Mach-O and COFF as on ELF (#817). Several plain COFF sections of one name were refused, and a Mach-O section offset and a record that names its target's section did not read back.
+
 ## [0.10.6] - 2026-12-26
 
 ### Changed
