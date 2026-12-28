@@ -237,7 +237,11 @@ def shown(x, y):
         at = [i for i, (p, q) in enumerate(zip(x, y)) if p != q][:4]
         return f'differ at {", ".join(map(hex, at))}' if at else 'differ in length'
     if isinstance(x, list):
-        return f'{[r for r in x if r not in y][:2]} became {[r for r in y if r not in x][:2]}'
+        # as many of each as the other lacks, so one that is only repeated is shown
+        lost, made = list(x), []
+        for r in y:
+            lost.remove(r) if r in lost else made.append(r)
+        return f'{lost[:2]} became {made[:2]}'
     return f'{x} became {y}'
 
 
