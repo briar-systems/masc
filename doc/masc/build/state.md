@@ -932,7 +932,7 @@ reads a builder through their calls, as `masc.build.set_of` or `masc.build.label
 | `frame_to` | `opt[mink.model.frame.Destinations]` | the tables the frames are written to, none for the format's default |
 | `bridges` | `std.collections.vector.Vector[Bridged]` | the thunks that bridge labels between the conventions of an image holding code of two, in the order stated |
 | `defined` | `opt[Label]` | the label placed last, which `placed_here` answers while nothing is written after it |
-| `mapping` | `opt[*mink.format.pair.Mapping]` | the mapping symbols written, the (format, architecture) pair's (`mink.format.pair.Mapping`), none where it states none |
+| `mapping` | `opt[*mink.format.pair.Mapping]` | the mapping symbols written, the (format, architecture) pair's (`mink.format.pair.Mapping`), none where it states none or expects none |
 | `modes` | `masc.core.mode.State` | the assembler modes the next statement is read under, each at its initial value until changed |
 | `states` | `std.collections.vector.Vector[masc.core.mode.State]` | every value the modes have held, a new one recorded each time a mode changes, which fragments name by index |
 | `state` | `u32` | the index of `modes` among `states` |

@@ -11,7 +11,8 @@ Uses types from [`masc.core.syntax`](../core/syntax.md).
 | [`by_place`](#by_place) | labels ordered by section, offset and handle |
 | [`by_mark`](#by_mark) | mapping symbols ordered by section and offset |
 | [`stems`](#stems) | whether `name` starts with `stem`, and with `exact` is it |
-| [`mapping_symbol`](#mapping_symbol) | whether symbol `sym` is a mapping symbol the text's assembler writes: a placed local of no type named by the code stem, followed by anything when the code mark names the view, or by the data stem |
+| [`mapping_symbol`](#mapping_symbol) | whether symbol `sym` of the object is a mapping symbol, which the text never states |
+| [`is_mapping`](#is_mapping) | whether symbol `sym` of object `o` is one of the mapping symbols `m`: a placed local of no type named by the code stem, followed by anything when the code mark names the view, or by the data stem |
 | [`marks_code`](#marks_code) | whether `name` is spelled as a code mark: the code stem, followed by anything when the code mark names the view |
 | [`by_site`](#by_site) | relocation sites ordered by section, offset and the relocation |
 | [`by_kind`](#by_kind) | the set's fixup kinds ordered by the format's kind they are bound to, then by their own number |
@@ -66,7 +67,15 @@ whether `name` starts with `stem`, and with `exact` is it
 pub fun mapping_symbol(d: *Disasm, sym: *mink.model.object.Symbol) bool
 ```
 
-whether symbol `sym` is a mapping symbol the text's assembler writes: a placed local of no type named by the code stem,
+whether symbol `sym` of the object is a mapping symbol, which the text never states
+
+### is_mapping
+
+```mach
+pub fun is_mapping(m: *mink.format.pair.Mapping, o: *mink.model.object.Object, sym: *mink.model.object.Symbol) bool
+```
+
+whether symbol `sym` of object `o` is one of the mapping symbols `m`: a placed local of no type named by the code stem,
 followed by anything when the code mark names the view, or by the data stem
 
 ### marks_code
