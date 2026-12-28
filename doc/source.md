@@ -149,7 +149,7 @@ names its table, unless the source declares the name itself.
 | `.balign n`                        | align to n bytes                           |
 | `.p2align n`                       | align to 2^n bytes                         |
 | `.fit n, label`                    | lay the code up to `label` in as few n-byte blocks as its length allows |
-| `.reloc offset, KIND, expr`        | a relocation stated by hand, by the format's name of its kind |
+| `.reloc offset, KIND, expr`        | a relocation stated by hand, by the format's name of its kind, or mink's, as `secrel32` on Mach-O, whose records state no section offset |
 
 An alignment in a code section is filled with the set's no-op patterns.
 
@@ -206,13 +206,15 @@ returns to the section before the current one.
   The types are the S_ section types spelled in lower case, as `regular`,
   `zerofill` or `cstring_literals`, and the attributes read are
   `pure_instructions` and `debug`.
-- COFF: `"flags", selection, symbol`. The flag letters are `x` code, `d`
-  initialized data, `b` uninitialized data, `i` link information, `w`
+- COFF: `"flags", selection, symbol, unique, number`. The flag letters are
+  `x` code, `d` initialized data, `b` uninitialized data, `i` link information, `w`
   writable, `r` read only, `D` dropped by the link and `n` removed by the
   link, a section no image loads. The selections are
   `discard`, `one_only`, `same_size`, `same_contents`, `largest` and
   `associative`. A link drops a section under a selection that nothing
-  reaches, and always keeps one with none, `.text` among them.
+  reaches, and always keeps one with none, `.text` among them. `unique, N`
+  opens a section apart from the others of its name, after the selection when
+  there is one.
 
 ```
     .section .rodata, "a", @progbits

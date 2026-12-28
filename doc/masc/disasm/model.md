@@ -286,6 +286,7 @@ pub rec Disasm {
     anchors:    std.collections.vector.Vector[Label];
     folded:     std.collections.vector.Vector[u32];
     restated:   std.collections.vector.Vector[Restated];
+    sectioned:  std.collections.vector.Vector[bool];
     stands:     std.collections.vector.Vector[u32];
     unnamed:    std.collections.vector.Vector[bool];
     line_table: opt[str];
@@ -356,6 +357,7 @@ the state of one disassembly
 | `anchors` | `std.collections.vector.Vector[Label]` | the labels the disassembler states, in place order, each numbered after the stem |
 | `folded` | `std.collections.vector.Vector[u32]` | per symbol, the weak external whose default definition it is, plus one, 0 for a symbol that is none |
 | `restated` | `std.collections.vector.Vector[Restated]` | per section, the keyed directive a coff literal comdat is restated by, none for any other section |
+| `sectioned` | `std.collections.vector.Vector[bool]` | per relocation, whether its record names its target's section and not the symbol there (`dialect.Dialect`) |
 | `stands` | `std.collections.vector.Vector[u32]` | per symbol, the handle of the label that stands for a restated literal's leader, 0 for any other symbol |
 | `unnamed` | `std.collections.vector.Vector[bool]` | per symbol, whether the text states it by an anchor as it does a nameless one, its own name shared |
 | `line_table` | `opt[str]` | the name the text refers to the line table by, none for a format with no line table section |

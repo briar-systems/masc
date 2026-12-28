@@ -225,5 +225,6 @@ section, else the section's start
 pub fun aim(d: *Disasm, r: *mink.model.object.Reloc, site: *Site) res[opt[Aimed], mink.base.fail.Fail]
 ```
 
-what relocation `r` refers to as the text names it, none for a marker
+what relocation `r` refers to as the text names it, none for a marker. a placed symbol the record does not name is told by
+the anchor at its place, a label the object holds no symbol for
 
