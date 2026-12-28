@@ -19,6 +19,7 @@ Uses types from [`masc.core.field`](../core/field.md), [`masc.core.state`](../co
 | [`refuse`](#refuse) | a refusal of wording `message` about no label and naming nothing more |
 | [`refused`](#refused) | a failed outcome refused as `refuse` makes it |
 | [`about`](#about) | a failed outcome refused with wording `message` about label `label` |
+| [`referring`](#referring) | a failed outcome refused with wording `message` about a reference to label `label` |
 | [`memory`](#memory) | a refusal because memory ran out, worded field.MEMORY |
 | [`starved`](#starved) | the allocator's refusal `r` stands for: mink's, where the object it lays refused storage, and storage exhausted where it is worded field.MEMORY, as the builder keeps no allocator's refusal of its own |
 | [`encoding`](#encoding) | a refusal carrying the encoder's refusal `r`, worded as `r` is |
@@ -178,6 +179,7 @@ what a refusal of the builder names beyond its wording, one thing at most
 pub rec Refusal {
     message: str;
     label:   u32;
+    refers:  bool;
     detail:  Detail;
     at:      opt[mink.model.object.Place];
 }
@@ -189,6 +191,7 @@ why the builder refused, leaving itself as it was
 | :--- | :--- | :--- |
 | `message` | `str` | what was refused, one of the wordings above, field.MEMORY or the cited reason of a convention the object's context is not admitted by |
 | `label` | `u32` | the label it is about, operand.NO_SYMBOL for none |
+| `refers` | `bool` | whether it is about a reference to the label, and not about the label itself |
 | `detail` | `Detail` | what the refusal names beyond its wording |
 | `at` | `opt[mink.model.object.Place]` | where in the laid out object the instruction or datum stands that layout refused to encode, or the field whose relocation it refused, which `place_of` measures the caller's labels against, none for every other refusal |
 
@@ -232,6 +235,20 @@ a failed outcome refused with wording `message` about label `label`
 | :--- | :--- |
 | `message` | the wording |
 | `label` | the label it is about, operand.NO_SYMBOL for none |
+| **returns** | the error holding the refusal |
+
+### referring
+
+```mach
+pub fun referring(message: str, label: u32) err[Refusal]
+```
+
+a failed outcome refused with wording `message` about a reference to label `label`
+
+| Parameter | |
+| :--- | :--- |
+| `message` | the wording |
+| `label` | the label referred to, operand.NO_SYMBOL for none |
 | **returns** | the error holding the refusal |
 
 ### memory

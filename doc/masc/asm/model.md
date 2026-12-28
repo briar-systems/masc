@@ -52,6 +52,7 @@ Uses types from [`masc.asm.source`](source.md), [`masc.build.refusal`](../build/
 | [`Layers`](#layers) | `rec` | layers as a pointer to layer pointers and a count |
 | [`Options`](#options) | `rec` | what the assembler is asked to make |
 | [`Lacked`](#lacked) | `tag` | what of a context a refusal of assembly names it lacks, one at most |
+| [`Name`](#name) | `rec` | the name of the label a refusal is about, by value, so it outlives the assembler |
 | [`Refusal`](#refusal) | `rec` | why assembly stopped, which outlives the assembler and so holds nothing of it |
 | [`Facts`](#facts) | `rec` | what the source declared of one label |
 | [`Defining`](#defining) | `rec` | a coff symbol definition `.def` opened and `.endef` has not closed |
@@ -80,6 +81,7 @@ Uses types from [`masc.asm.source`](source.md), [`masc.build.refusal`](../build/
 | [`constant_or`](#constant_or) | operand `k` of `args` as a constant, `otherwise` when it is not given |
 | [`datum`](#datum) | operand `k` of `args` written as a datum of `width` bytes: a constant in the set's byte order, a symbol's address, or a difference of labels, each `.` the place it is written |
 | [`symbol`](#symbol) | the label operand `k` of `args` names |
+| [`defined`](#defined) | the label operand `k` of `args` names, which the statement places or gives a value or storage, where a refusal about it then points |
 | [`declare_binding`](#declare_binding) | label `l` declared to bind as `binding`, refused when another binding was declared |
 | [`declare_search`](#declare_search) | label `l` declared a weak external searched for as `search`, its fallback what `.set` equates it to, refused when another binding or search was declared |
 | [`declare_visibility`](#declare_visibility) | label `l` declared to be visible as `visibility`, refused when another visibility was declared |
@@ -393,11 +395,30 @@ what of a context a refusal of assembly names it lacks, one at most
 | `mode` | `masc.build.refusal.Mismatch` | the architecture and what of its entry the object's context lacks, when it does not enter it |
 | `unmet` | `masc.core.unmet.Unmet` | what the refused statement needed that the context in force where it was refused lacked |
 
+### Name
+
+```mach
+pub rec Name {
+    bytes: [NAME_KEPT]u8;
+    kept:  usize;
+    len:   usize;
+}
+```
+
+the name of the label a refusal is about, by value, so it outlives the assembler
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `bytes` | `[NAME_KEPT]u8` | its first bytes |
+| `kept` | `usize` | how many of them are its |
+| `len` | `usize` | its whole length, 0 for no label or one of no name |
+
 ### Refusal
 
 ```mach
 pub rec Refusal {
     message: str;
+    name:    Name;
     span:    masc.core.diagnostic.Span;
     site:    masc.core.diagnostic.Position;
     lacked:  Lacked;
@@ -410,6 +431,7 @@ why assembly stopped, which outlives the assembler and so holds nothing of it
 | Field | Type | |
 | :--- | :--- | :--- |
 | `message` | `str` | the wording |
+| `name` | `Name` | the name of the label it is about |
 | `span` | `masc.core.diagnostic.Span` | the text refused |
 | `site` | `masc.core.diagnostic.Position` | where the file being assembled states it, for a refusal in an expansion |
 | `lacked` | `Lacked` | what of a context it names the context lacked |
@@ -427,6 +449,8 @@ pub rec Facts {
     equated:    opt[masc.syntax.expr.Expr];
     fixed:      bool;
     used:       opt[masc.core.diagnostic.Position];
+    named:      opt[masc.core.diagnostic.Span];
+    placed:     opt[masc.core.diagnostic.Span];
 }
 ```
 
@@ -442,6 +466,8 @@ what the source declared of one label
 | `equated` | `opt[masc.syntax.expr.Expr]` | the value `.set` or `.equ` gave it |
 | `fixed` | `bool` | whether `.equ` gave it, so nothing may redefine it |
 | `used` | `opt[masc.core.diagnostic.Position]` | where a statement first referred to it by its handle |
+| `named` | `opt[masc.core.diagnostic.Span]` | where a directive first named it |
+| `placed` | `opt[masc.core.diagnostic.Span]` | where a statement placed it, or last gave it a value or storage |
 
 ### Defining
 
@@ -736,6 +762,15 @@ pub fun symbol(m: *Assembler, args: *Args, k: u32) res[masc.build.state.Label, m
 
 the label operand `k` of `args` names
 
+### defined
+
+```mach
+pub fun defined(m: *Assembler, args: *Args, k: u32) res[masc.build.state.Label, masc.core.diagnostic.Diagnostic]
+```
+
+the label operand `k` of `args` names, which the statement places or gives a value or storage, where a refusal about
+it then points
+
 ### declare_binding
 
 ```mach
@@ -974,6 +1009,6 @@ pub fun finish(m: *Assembler) res[*mink.model.object.Object, Refusal]
 ```
 
 what every layer writes at the end, every label made a symbol, and mink's neutral object built, the builder's and lent
-until it is taken (`build.take`) or the assembler is released. a builder refusal about a label is placed where the
-source first referred to it, and one about a view at the statement that first put it in force
+until it is taken (`build.take`) or the assembler is released. a builder refusal about a label names it and is placed
+where the source states it, or first refers to it for one about a reference, and one about a view at the statement that first put it in force
 

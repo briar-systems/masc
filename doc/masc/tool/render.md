@@ -124,10 +124,12 @@ its bytes marked
 ### refusal
 
 ```mach
-pub fun refusal(t: *masc.tool.text.Text, code: str, name: str, src: *u8, len: usize, message: str, span: masc.core.diagnostic.Span, u: *masc.core.unmet.Unmet)
+pub fun refusal(t: *masc.tool.text.Text, code: str, name: str, src: *u8, len: usize, message: str, about: View, cut: bool, span: masc.core.diagnostic.Span, u: *masc.core.unmet.Unmet)
 ```
 
-the refusal worded `message` of `span` in `src[0..len]`, named `name`, that needed `u`, which words what it needed
+the refusal worded `message` of `span` in `src[0..len]`, named `name`, that needed `u`, which words what it needed. the
+label it is about, `about`, follows the wording in quotes, `cut` when the refusal keeps only its start, and nothing
+does for one of no bytes
 
 ### mode
 
