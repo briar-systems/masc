@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.8] - 2026-12-28
+
+### Added
+
+- A COFF `.section` takes a selection with no symbol after it, as `.section .pdata$f, "dr", discard`, for a section only its own symbol leads (briar-systems/mink#890). Only an unwind section, under any selection but `associative`, or a section under `one_only` may leave the symbol out. `build.section.select` states the same, `lone_rule` reads it, and `Sections.lone` of a dialect says how its format holds it.
+- The SPIR-V typings state the stride every cooperative matrix load and store passes, as a `Presence` whose `when` is `ABSENT`, and which instructions take an object of a bfloat16 type, as an `Encoding` read by `encoding_of` and `encoding_admits` (#835). `Presence` has `why`, the rule the operand is there by.
+
+### Changed
+
+- masc requires mink `^0.11.7`.
+- A refusal raised once the text has ended names the label it is about and points at the statement that places it or gives it a value. It pointed at line 1 for a label nothing refers to (#839). One about a reference to the label still points at the reference. `asm.model.Refusal` has `name` and the builder's `Refusal` has `refers`.
+
+### Fixed
+
+- A COFF COMDAT section only its own section symbol leads, as mingw compilers write `.pdata$name` and `.xdata$name`, keeps its selection when it is disassembled and assembled again. A link of the result kept every copy (briar-systems/mink#890).
+
 ## [0.10.7] - 2026-12-28
 
 ### Added
