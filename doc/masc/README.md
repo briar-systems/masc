@@ -1,6 +1,6 @@
 # masc
 
-Version 0.10.8.
+Version 0.10.9.
 
 | Artifact | Kind | Entry |
 | :--- | :--- | :--- |
