@@ -16,7 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- masc requires mink `^0.11.9`.
+- masc requires mink `^0.11.10`.
 - An AArch64 COFF object's `$x` is read as a mapping symbol and no longer printed as a label. `$d` marks data in its code, which is printed as bytes (#843).
 
 ### Fixed
