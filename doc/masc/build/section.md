@@ -14,6 +14,8 @@ Source: [`src/build/section.mach`](../../../src/build/section.mach)
 | [`begin_item`](#begin_item) | the next label placed in section `s` starts an item, a symbol of the object, local when it is none, so the format names the item by it: a coff comdat by its leader, and where the format's files are cut at their symbols the atom a linker keeps or drops apart from what precedes it, as a jump table placed after another item's data |
 | [`join`](#join) | section `s` put in the comdat group of signature `signature`, the group of each section of that signature, which keeps any one copy of it across the objects linked (mink's `group.ANY`) |
 | [`join_by`](#join_by) | section `s` put in the comdat group of signature `signature`, which keeps a copy by `rule`, as coff's selections state one, every section of the signature's group stating the same rule |
+| [`select`](#select) | section `s` put under the comdat selection of `rule` that only its own symbol leads, as mingw compilers write `.pdata$name` and `.xdata$name`: it is in no group, since the selection names no copy, and the object states the selection as a fact of the format (`dialect.Lone`) |
+| [`lone_rule`](#lone_rule) | the rule of the selection section `s`'s own symbol leads (`select`), nil for a section under none |
 | [`split_by_symbols`](#split_by_symbols) | every section cut at its symbols, as mach-o's `.subsections_via_symbols` cuts the whole file (mach-o/loader.h, MH_SUBSECTIONS_VIA_SYMBOLS): each one loaded whole is split, and unwind records and what only describes code keep their own disposition, as mink's mach-o reader reads them |
 | [`copy`](#copy) | a section holding part of the copy of the merged definition `name` of identity `identity` (mink.model.merged), of the kind and flags `spec` states, for the caller to switch to |
 | [`copy_at`](#copy_at) | the copy of the merged definition `name` of identity `identity` continued from section `s`, as a source states it where it stands: on a format whose copies are groups, a section of its own of `s`'s kind as `copy` opens one, and on one whose copies are atoms, `s` itself, made a section copies are atoms of, the next label placed in it starting an atom of the copy |
@@ -25,7 +27,7 @@ Source: [`src/build/section.mach`](../../../src/build/section.mach)
 | [`owner_of`](#owner_of) | the section `s` is ordered after, none for a section of no link order |
 | [`holds_copies`](#holds_copies) | whether section `s` is the one of its kind that copies of merged definitions are atoms of (`copy`), where the dialect holds copies so |
 | [`group_of`](#group_of) | the signature of the comdat group section `s` is in, none for a section in none |
-| [`group_rule`](#group_rule) | the rule the comdat group section `s` is in keeps a copy by, the associative rule for a section `associate` keeps, nil for a section in none |
+| [`group_rule`](#group_rule) | the rule the comdat group section `s` is in keeps a copy by, the associative rule for a section `associate` keeps, the rule of the selection its own symbol leads for one `select` puts under it, nil for a section under none |
 | [`section_named`](#section_named) | the first section opened with the name `name` and not apart, none when no section is |
 | [`matches`](#matches) | whether section `s` was opened as `spec` states, its name aside |
 | [`current`](#current) | the current section, none before one is switched to, STARTING while it is the starting section not yet opened |
@@ -102,6 +104,26 @@ pub fun join_by(b: *Builder, s: Section, signature: View, rule: *mink.model.grou
 section `s` put in the comdat group of signature `signature`, which keeps a copy by `rule`, as coff's selections
 state one, every section of the signature's group stating the same rule. a rule that names a leader section, as
 coff's associative selection does, is `associate`'s, and refused here
+
+### select
+
+```mach
+pub fun select(b: *Builder, s: Section, rule: *mink.model.group.Rule) err[Refusal]
+```
+
+section `s` put under the comdat selection of `rule` that only its own symbol leads, as mingw compilers write
+`.pdata$name` and `.xdata$name`: it is in no group, since the selection names no copy, and the object states the
+selection as a fact of the format (`dialect.Lone`). refused for a section the format needs a symbol to lead or whose
+disposition is not the one the format reads back, and for one in a group or ordered after another. no symbol of the
+object may be placed in it, as it would lead the selection instead, which finishing refuses
+
+### lone_rule
+
+```mach
+pub fun lone_rule(b: *Builder, s: Section) *mink.model.group.Rule
+```
+
+the rule of the selection section `s`'s own symbol leads (`select`), nil for a section under none
 
 ### split_by_symbols
 
@@ -218,7 +240,7 @@ pub fun group_rule(b: *Builder, s: Section) *mink.model.group.Rule
 ```
 
 the rule the comdat group section `s` is in keeps a copy by, the associative rule for a section `associate` keeps,
-nil for a section in none
+the rule of the selection its own symbol leads for one `select` puts under it, nil for a section under none
 
 ### section_named
 

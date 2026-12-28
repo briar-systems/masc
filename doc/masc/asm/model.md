@@ -89,7 +89,7 @@ Uses types from [`masc.asm.source`](source.md), [`masc.build.refusal`](../build/
 | [`binding_of`](#binding_of) | the binding declared of label `l`, none when no directive declared one |
 | [`equate`](#equate) | label `l` equated to `e`, its `.` bound to the cursor: `.set` when `fixed` is false, which may redefine it, and `.equ` when true, which may not, and neither may redefine a label placed |
 | [`enter`](#enter) | the section named `name`, opened as `spec` when it is new and refused when `stated` and it was opened otherwise, made current with the section before it the previous |
-| [`enter_kept`](#enter_kept) | the section `enter` enters under keys `k`: the section of that name, number, comdat group and owner, never one that differs in any of them, refused when its group keeps a copy by another rule |
+| [`enter_kept`](#enter_kept) | the section `enter` enters under keys `k`: the section of that name, number, comdat group and owner, and under a selection its own symbol leads or none, never one that differs in any of them, refused when its group or its own selection is of another rule |
 | [`linked`](#linked) | the section a link-order section names by `name` to be ordered after: the section of the label of that name placed so far, else the first section of that name not kept apart, a symbol read before a section's name |
 | [`switch_to`](#switch_to) | section `s` made current, the current one becoming the previous |
 | [`push_section`](#push_section) | the current and previous sections pushed onto the section stack, refused while a bridge is half stated |
@@ -541,6 +541,7 @@ pub rec Keys {
     group:  opt[View];
     rule:   *mink.model.group.Rule;
     owner:  opt[masc.build.state.Section];
+    lone:   *mink.model.group.Rule;
 }
 ```
 
@@ -552,6 +553,7 @@ what keeps a section apart from the others of its name, each none for a section 
 | `group` | `opt[View]` | the signature of the comdat group it is in |
 | `rule` | `*mink.model.group.Rule` | the rule that group keeps a copy by, read with `group`, or with `owner` the associative rule of a section kept with its owner, as a coff associative selection keeps it |
 | `owner` | `opt[masc.build.state.Section]` | the section it is ordered after, as an elf link-order section, or kept with under the associative rule |
+| `lone` | `*mink.model.group.Rule` | the rule of the comdat selection its own symbol leads, in no group and of no owner, nil for a section under none |
 
 ## Functions
 
@@ -816,8 +818,9 @@ number, never the one the name alone enters
 pub fun enter_kept(m: *Assembler, name: View, spec: masc.build.state.Spec, stated: bool, k: Keys) err[masc.build.refusal.Refusal]
 ```
 
-the section `enter` enters under keys `k`: the section of that name, number, comdat group and owner, never one that
-differs in any of them, refused when its group keeps a copy by another rule. a section any key keeps apart is never
+the section `enter` enters under keys `k`: the section of that name, number, comdat group and owner, and under a
+selection its own symbol leads or none, never one that differs in any of them, refused when its group or its own
+selection is of another rule. a section any key keeps apart is never
 the one the name alone enters
 
 ### linked

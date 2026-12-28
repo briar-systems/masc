@@ -47,7 +47,7 @@ Uses types from [`masc.asm.model`](model.md), [`masc.build.refusal`](../build/re
 | [`section_type`](#section_type) | the type a `.section` states for the section `name` of `kind` with `flags` and entries of `entsize` so it reads back to that kind under the object format's naming `n`, none when no type does |
 | [`coff_letters`](#coff_letters) | the flag string `spelled` read by the letters of the dialect's sections `d` |
 | [`macho_header`](#macho_header) | the `.section` line that reads back, under mach-o's naming `n` and the dialect's sections `d`, to a section named `name` of `kind`, `flags` and entries of `entsize`, a literal pointer `pointer` bytes wide, appended to `out`: the name alone when its convention opens it so, else the name and the first type word that classifies it so, alone or with the first attribute that does |
-| [`coff_header`](#coff_header) | the `.section` line that reads back, under coff's naming `n` and the dialect's sections `d`, to a section named `name` of `kind`, `flags` and entries of `entsize`, in the comdat group `group` signs, kept by `rule`, appended to `out`, `group` naming the leader for an associative rule |
+| [`coff_header`](#coff_header) | the `.section` line that reads back, under coff's naming `n` and the dialect's sections `d`, to a section named `name` of `kind`, `flags` and entries of `entsize`, under the selection of `rule`, nil for none, appended to `out` |
 | [`named_section`](#named_section) | the section the dialect's directive at the row's parameter enters by its own name, as `.text`, opened as that name's convention states |
 | [`keyed`](#keyed-1) | the keyed directive that enters a section of `kind`, none for a kind none enters |
 | [`binding_directive`](#binding_directive) | the directive that gives a symbol binding `b`, the first row that does, none when none does |
@@ -88,7 +88,7 @@ Uses types from [`masc.asm.model`](model.md), [`masc.build.refusal`](../build/re
 | `UNKNOWN_ATTRIBUTE` | `str` | `"the neutral section holds nothing of this section attribute apart from its kind"` |  |
 | `STUBS` | `str` | `"no section mink's object holds states a symbol stub size"` |  |
 | `UNKNOWN_SELECTION` | `str` | `"no rule of mink's groups keeps this comdat selection"` |  |
-| `COMDAT_SYMBOL` | `str` | `"the comdat symbol is expected here"` |  |
+| `COMDAT_SYMBOL` | `str` | `` "the comdat symbol is expected here, as a section's own symbol leads only an unwind section's selection or `one_only`" `` |  |
 | `UNLED` | `str` | `"the associative leader is a symbol in no section, nor names one, so far"` |  |
 | `DEFINING` | `str` | `"a symbol definition is opened while another is open"` |  |
 | `UNDEFINING` | `str` | `` "the symbol definition directive has no `.def` open" `` |  |
@@ -236,8 +236,9 @@ pub fun coff_header(out: *std.collections.vector.Vector[u8], n: *mink.format.con
 ```
 
 the `.section` line that reads back, under coff's naming `n` and the dialect's sections `d`, to a section named
-`name` of `kind`, `flags` and entries of `entsize`, in the comdat group `group` signs, kept by `rule`, appended to
-`out`, `group` naming the leader for an associative rule. an element size, which no coff header states, is refused but
+`name` of `kind`, `flags` and entries of `entsize`, under the selection of `rule`, nil for none, appended to `out`.
+`group` signs the comdat group the selection keeps a copy of, or names the leader for an associative rule, and is none
+for a selection the section's own symbol leads. an element size, which no coff header states, is refused but
 for a function table's, and so is a rule no selection word states. `unique`, the dialect's word for it, and `number`
 open it apart from the others of its name, none for a section that needs no number
 

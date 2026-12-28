@@ -212,9 +212,14 @@ returns to the section before the current one.
   link, a section no image loads. The selections are
   `discard`, `one_only`, `same_size`, `same_contents`, `largest` and
   `associative`. A link drops a section under a selection that nothing
-  reaches, and always keeps one with none, `.text` among them. `unique, N`
-  opens a section apart from the others of its name, after the selection when
-  there is one.
+  reaches, and always keeps one with none, `.text` among them. A selection
+  with no symbol, as `.section .pdata$f, "dr", discard`, is led by the
+  section's own symbol, as mingw compilers write `.pdata$name` and
+  `.xdata$name`. Only an unwind section, under any selection but
+  `associative`, or a section under `one_only` may leave the symbol out, and
+  no symbol of the object may be placed in such a section, only labels the
+  symbol table leaves out, as `.Lname`. `unique, N` opens a section apart from
+  the others of its name, after the selection when there is one.
 
 ```
     .section .rodata, "a", @progbits

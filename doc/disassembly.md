@@ -127,11 +127,6 @@ owner no name reads back to, note records, index entries, a version record,
 a relocation that subtracts a symbol, a call frame record no `.cfi_*` line
 states and a significant address of a section symbol or a nameless one.
 
-One loss is not reported yet. A COFF unwind section under a selection that no
-symbol but its own section's leads, as mingw compilers write `.pdata$name` and
-`.xdata$name`, prints as a plain section, so the object assembled again keeps
-every copy of it.
-
 A copy of a merged definition whose identity the object holds by its symbol
 rather than by a section's group, as on Mach-O, is stated by `.copy name,
 identity` before its label. An object that lists the symbols whose addresses
@@ -167,7 +162,10 @@ as `.section .text.hot, "ax", @progbits, unique, 1` on ELF and
 `.section .rdata, "dr", unique, 1` on COFF. On COFF a section the link drops
 unless something reaches it names its leader instead, as
 `.section .text, "xr", one_only, name`, whether or not another has its name,
-and a plain section is one the link always keeps. Mach-O has no such number,
+and a plain section is one the link always keeps. A COFF section whose own
+symbol leads its selection, as mingw compilers write `.pdata$name` and
+`.xdata$name`, prints the selection and no symbol, as
+`.section .pdata$f, "dr", discard`. Mach-O has no such number,
 and a later section of a name is refused.
 
 ### Aliases
