@@ -236,6 +236,7 @@ the symbols of one name
 ```mach
 pub rec Census {
     first:       std.collections.vector.Vector[bool];
+    lone:        std.collections.vector.Vector[*mink.model.group.Rule];
     patched:     std.collections.vector.Vector[bool];
     leader:      std.collections.vector.Vector[u32];
     placed:      std.collections.vector.Vector[u32];
@@ -252,6 +253,7 @@ what `census.survey` counted of the object
 | Field | Type | |
 | :--- | :--- | :--- |
 | `first` | `std.collections.vector.Vector[bool]` | per section, whether it is the first of its key among the sections that read back by a name |
+| `lone` | `std.collections.vector.Vector[*mink.model.group.Rule]` | per section, the rule of the selection its own symbol leads, nil for a section under none |
 | `patched` | `std.collections.vector.Vector[bool]` | per section, whether a relocation is held by it |
 | `leader` | `std.collections.vector.Vector[u32]` | per section, the first symbol in the symbol table placed in it that is no section symbol, plus one |
 | `placed` | `std.collections.vector.Vector[u32]` | per section, the first symbol placed in it, plus one |

@@ -118,6 +118,8 @@ Uses types from [`masc.core.field`](../core/field.md), [`masc.core.state`](../co
 | `REGROUPED` | `str` | `"section put in a group twice"` |  |
 | `SIGNATURE` | `str` | `"section group with an empty signature"` |  |
 | `RULED` | `str` | `"comdat group whose sections keep a copy by two rules"` |  |
+| `LONE` | `str` | `"section its own symbol cannot lead under this selection, of this kind in this format"` |  |
+| `LED` | `str` | `"symbol placed in a section whose own symbol leads its selection, which it would lead instead"` |  |
 | `NO_COPIES` | `str` | `"copy of a merged definition in a format that holds none"` |  |
 | `UNCUT` | `str` | `"file cut at its symbols in a format that cuts none so"` |  |
 | `REORDERED` | `str` | `"section given a link order twice"` |  |

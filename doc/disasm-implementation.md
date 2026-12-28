@@ -135,13 +135,15 @@ of that name is opened apart by the dialect's unique number, as elf's
 `.section .text, "ax", @progbits, unique, 1` and coff's
 `.section .rdata, "dr", unique, 1`. a coff section in no group that a link
 drops unless something reaches it is written by its leader, as
-`.section .text, "xr", one_only, name`, the first of its name or not, and one
-a link always keeps is written plain. mach-o has no such number, so a later
+`.section .text, "xr", one_only, name`, the first of its name or not, one whose
+own symbol leads its selection, which the object states by mink's `SELECTION`
+fact, is written by the selection alone, as `.section .pdata$f, "dr", discard`,
+and one a link always keeps is written plain. mach-o has no such number, so a later
 section of a name is refused there.
 the traits an object states are the caller's to give the assembler again,
 as they were the caller's to give, and `unwritten` reports them, as the abi
-row and trait rows the caller gives, so none is left out silently. the facts a format keys to itself, as an ELF section's type number, are the format's, which no
-source dialect states.
+row and trait rows the caller gives, so none is left out silently. the other facts a format keys to itself, as an ELF section's type number, are
+the format's, which no source dialect states.
 
 an object file is read through mink's registered formats, its format
 sniffed from its magic and converted to the neutral model, so any format

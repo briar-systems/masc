@@ -51,7 +51,9 @@ unless something reaches it is stated on coff, whose plain sections a link
 always keeps, by its leader, the first symbol placed in it, as
 `.section .text, "xr", one_only, name`, whether or not another has its
 name, and one no symbol leads, or that holds nothing, is plain, as its
-object holds it. a dialect with no unique number, as mach-o's, refuses the
+object holds it. a section under a selection its own symbol leads is stated
+on coff by the selection and no symbol, as `.section .pdata$f, "dr", discard`.
+a dialect with no unique number, as mach-o's, refuses the
 later section of a name. a copy
 of a merged definition is written as the format holds it: on elf and coff
 its own section in the group its copy signature signs, on mach-o an atom of

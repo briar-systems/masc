@@ -40,6 +40,7 @@ Uses types from [`masc.core.stream`](../core/stream.md).
 | [`Words`](#words) | `rec` | type words as a pointer to words and a count |
 | [`Unit`](#unit) | `tag` | what the alignment operand of a common storage directive counts |
 | [`Sections`](#sections) | `rec` | how a dialect's text states a section |
+| [`Lone`](#lone) | `rec` | how a format's objects hold a section under a comdat selection that no symbol but the section's own leads, as mingw compilers write `.pdata$name` and `.xdata$name` |
 | [`Bridges`](#bridges) | `rec` | how a dialect's text states an object's bridges: under `.section` of the section's name, each a `.symidx` of the symbol served, a `.symidx` of its thunk and the four-byte type word of its role, which mink's coff bridging pairs with the role |
 | [`Symbols`](#symbols) | `tag` | how a dialect's text states a symbol's kind and size, which is what its format holds of them |
 | [`Copies`](#copies) | `tag` | where a format holds the copies of a merged definition (mink.model.merged) |
@@ -91,7 +92,7 @@ the grammar of a dialect's `.section`, after the section's name
 | :--- | :--- | :--- |
 | `elf` |  | `"flags", @type, entsize, linked, signature, comdat, unique, number` |
 | `macho` |  | the name as `segment,section`, then `type, attribute+attribute` |
-| `coff` |  | `"flags", selection, symbol` |
+| `coff` |  | `"flags", selection, symbol, unique, number`, no symbol where the section's own leads the selection |
 
 ### Named
 
@@ -238,6 +239,7 @@ pub rec Sections {
     selections: Selections;
     attributes: Attributes;
     plain:      fun(*mink.model.section.Kind, View) *mink.model.section.Disposition;
+    lone:       *Lone;
 }
 ```
 
@@ -254,6 +256,29 @@ how a dialect's text states a section
 | `selections` | `Selections` | its comdat selection words, for a form that states one |
 | `attributes` | `Attributes` | the attribute words its `.section` reads after the type, each stating only flags that classify the section with its type word |
 | `plain` | `fun(*mink.model.section.Kind, View) *mink.model.section.Disposition` | how garbage collection treats a section of a kind and name in no group, as the format's reader reads one |
+| `lone` | `*Lone` | how the format's objects hold a section whose own symbol leads its selection, nil for a format of none |
+
+### Lone
+
+```mach
+pub rec Lone {
+    key:         u32;
+    disposition: fun(*mink.model.section.Kind, *mink.model.group.Rule) opt[*mink.model.section.Disposition];
+    code:        fun(*mink.model.group.Rule) opt[u8];
+    rule:        fun(u8) opt[*mink.model.group.Rule];
+}
+```
+
+how a format's objects hold a section under a comdat selection that no symbol but the section's own leads, as mingw
+compilers write `.pdata$name` and `.xdata$name`. it names no copy, so the neutral object holds the section in no group
+and the selection as a fact of the format
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `key` | `u32` | the key of the fact, whose value is the section's index in the high word and the selection's code in the low |
+| `disposition` | `fun(*mink.model.section.Kind, *mink.model.group.Rule) opt[*mink.model.section.Disposition]` | how garbage collection treats such a section of a kind under a rule, as the format's reader reads one, none for a section that needs a symbol to lead it |
+| `code` | `fun(*mink.model.group.Rule) opt[u8]` | the code of the selection that states a rule, none for a rule the format has no selection for |
+| `rule` | `fun(u8) opt[*mink.model.group.Rule]` | the rule the selection of a code states, none for a code of none |
 
 ### Bridges
 

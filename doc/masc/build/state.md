@@ -524,7 +524,7 @@ a section's state
 | `bytes` | `std.collections.vector.Vector[u8]` | its encoded bytes once finished |
 | `symbol` | `opt[mink.base.table.Id[mink.model.object.Symbol]]` | the object's symbol for the section, made when a relocation needs it |
 | `group` | `opt[mink.base.table.Id[mink.base.intern.Name]]` | the signature of the comdat group it is in, none for a section in none |
-| `rule` | `*mink.model.group.Rule` | the rule its group keeps a copy by, the associative rule for a section kept with its owner, nil for a section in none |
+| `rule` | `*mink.model.group.Rule` | the rule its group keeps a copy by, the associative rule for a section kept with its owner, in no group and of no owner the rule of the selection its own symbol leads, nil for a section under no selection |
 | `owner` | `opt[u32]` | the index of the section it is ordered after when linked, none for a section of no link order, and for an associative section the leader it is kept with |
 | `copies` | `bool` | whether it is the section of its kind that copies of merged definitions are atoms of, where the dialect holds copies so |
 | `copying` | `opt[u32]` | the copy, an index among the builder's, whose atom the next label placed in it starts |

@@ -11,7 +11,7 @@ Source: [`src/disasm/sections.mach`](../../../src/disasm/sections.mach)
 | [`listed_name`](#listed_name) | the name section `i` reads back with: its own, or the spelling of the directive that enters a nameless one by its kind, else the name the object format gives its kind, none for a nameless section of a kind the format has no name for |
 | [`group_of`](#group_of) | the signature of the comdat group section `i` is in, none for a section in none or kept with a leader, as a coff associative selection keeps it, which states its leader in place of a signature |
 | [`owner_of`](#owner_of) | the index of the section section `i` is ordered after, none for a section of no link order |
-| [`selected`](#selected) | whether section `i` is collected whole where the dialect states one so only by its leader's selection, as coff, whose sections in no group and under no selection a link always keeps: a section in no group and of no owner |
+| [`selected`](#selected) | whether section `i` is collected whole where the dialect states one so only by its leader's selection, as coff, whose sections in no group and under no selection a link always keeps: a section in no group and of no owner, whose own symbol leads no selection |
 | [`anchors_owner`](#anchors_owner) | whether section `i` names its owner, the section it is ordered after, by an anchor at the owner's start |
 | [`header`](#header) | the `.section` that opens section `i`, or the directive that enters a nameless one by its kind, and its alignment |
 | [`marked_at`](#marked_at) | whether section `i` holds code at `at`: as the mapping symbol at or before it marks it, the mapping symbols at `at` read, else `code` as it stands |
@@ -58,7 +58,8 @@ pub fun selected(d: *Disasm, i: u32) bool
 ```
 
 whether section `i` is collected whole where the dialect states one so only by its leader's selection, as coff, whose
-sections in no group and under no selection a link always keeps: a section in no group and of no owner
+sections in no group and under no selection a link always keeps: a section in no group and of no owner, whose own
+symbol leads no selection
 
 ### anchors_owner
 
@@ -77,7 +78,8 @@ pub fun header(d: *Disasm, i: u32) err[mink.base.fail.Fail]
 the `.section` that opens section `i`, or the directive that enters a nameless one by its kind, and its alignment. a
 section in a comdat group states the group's signature after its type, a section ordered after another names that
 one, its owner, after its type by the owner's own name or the anchor at its start, a section collected whole where
-only a selection states so names its leader, and any other after the first of its name in its group and of its owner is
+only a selection states so names its leader, one whose own symbol leads its selection states the selection alone, and
+any other after the first of its name in its group and of its owner is
 opened apart by the dialect's next unique number
 
 ### marked_at
