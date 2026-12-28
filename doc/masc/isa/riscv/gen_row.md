@@ -13,7 +13,7 @@ Uses types from [`masc.core.constraint`](../../core/constraint.md), [`masc.core.
 | Name | Type | Value | |
 | :--- | :--- | :--- | :--- |
 | `ACCESSES` | `[60]masc.core.effect.Access` | `[60]effect.Access{...}` |  |
-| `ALTERNATIVES` | `[188]masc.core.requirement.Alternative` | `[188]requirement.Alternative{...}` |  |
+| `ALTERNATIVES` | `[190]masc.core.requirement.Alternative` | `[190]requirement.Alternative{...}` |  |
 | `CLASSES` | `[19]u16` | `[19]u16{...}` |  |
 | `CODEC` | `masc.core.dispatch.Codec` | `dispatch.Codec{...}` |  |
 | `CONSTRAINTS` | `[83]masc.core.constraint.Constraint` | `[83]constraint.Constraint{...}` |  |
