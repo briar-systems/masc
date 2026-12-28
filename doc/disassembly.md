@@ -127,6 +127,11 @@ owner no name reads back to, note records, index entries, a version record,
 a relocation that subtracts a symbol, a call frame record no `.cfi_*` line
 states and a significant address of a section symbol or a nameless one.
 
+One loss is not reported yet. A COFF unwind section under a selection that no
+symbol but its own section's leads, as mingw compilers write `.pdata$name` and
+`.xdata$name`, prints as a plain section, so the object assembled again keeps
+every copy of it.
+
 A copy of a merged definition whose identity the object holds by its symbol
 rather than by a section's group, as on Mach-O, is stated by `.copy name,
 identity` before its label. An object that lists the symbols whose addresses
