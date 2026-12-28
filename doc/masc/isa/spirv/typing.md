@@ -33,16 +33,19 @@ Uses types from [`masc.core.requirement`](../../core/requirement.md).
 | [`Form`](#form) | `rec` | what one slot's type must be |
 | [`Member`](#member) | `rec` | what one member of the record a slot's type is must be, a pointer slot's being the record it points to |
 | [`Typed`](#typed) | `rec` | one type a typed row's data operand or its result may be, or point to, and what a use of it needs |
-| [`Presence`](#presence) | `rec` | an optional operand a call passes exactly when an enumerant operand holds one value, as a subgroup operation's ClusterSize follows its ClusteredReduce, which the grammar does not state, since the enumerant brings no params |
+| [`Presence`](#presence) | `rec` | an optional operand a call passes exactly when an enumerant operand holds one value, as a subgroup operation's ClusterSize follows its ClusteredReduce, which the grammar does not state, since the enumerant brings no params, or one every call passes, as a cooperative matrix load's Stride, which every memory layout reads |
 | [`Imaged`](#imaged) | `rec` | what an image instruction holds its image and its Image Operands to, which spir-v's image instructions and the vulkan environment state and the grammar does not |
 | [`Executes`](#executes) | `rec` | the execution models an instruction executes in, which the specification states in its prose and the grammar does not, as the derivatives and the implicit-lod forms execute in Fragment |
 | [`Part`](#part) | `rec` | what one operand of the type instruction of a handle slot must be, its operands numbered as that instruction's row numbers them, as the Rows of the right matrix of a multiply are the Columns of the left |
 | [`Typing`](#typing) | `rec` | the forms, typed types, type parts and image rules of one row |
 | [`Format`](#format) | `rec` | the number an image format's texels are read as, which vulkan's image format and type matching states and the grammar does not: an image of the format reads and writes texels of that class and width, the format storing `lanes` of their components |
+| [`Encoding`](#encoding) | `rec` | the instructions that may use an object whose type is or includes a float of one encoding, which an extension's validation rules state and the grammar does not |
 
 | Functions | |
 | :--- | :--- |
 | [`format_of`](#format_of) | the format of value `value` among `at`'s `len` formats, sorted by value, none for a format with none, as Unknown |
+| [`encoding_of`](#encoding_of) | the encoding of value `value` among `at`'s `len` encodings, none for one no rule holds |
+| [`encoding_admits`](#encoding_admits) | whether the core row at `row` may use an object of encoding `e` |
 | [`typed_as`](#typed_as) | whether relation `r` makes a slot's type the type of the slot it names, an integer's signedness aside |
 | [`of`](#of) | the typing of the row at `row` among `at`'s `len` typings, sorted by row, none for a row with none |
 
@@ -260,18 +263,21 @@ pub rec Presence {
     when:     u8;
     value:    u32;
     constant: bool;
+    why:      str;
 }
 ```
 
 an optional operand a call passes exactly when an enumerant operand holds one value, as a subgroup operation's
-ClusterSize follows its ClusteredReduce, which the grammar does not state, since the enumerant brings no params
+ClusterSize follows its ClusteredReduce, which the grammar does not state, since the enumerant brings no params, or
+one every call passes, as a cooperative matrix load's Stride, which every memory layout reads
 
 | Field | Type | |
 | :--- | :--- | :--- |
 | `operand` | `u8` | the optional operand, ABSENT for none |
-| `when` | `u8` | the enumerant operand |
+| `when` | `u8` | the enumerant operand, ABSENT where every call passes the operand |
 | `value` | `u32` | the value that brings it |
 | `constant` | `bool` | whether it must be a constant |
+| `why` | `str` | why every call passes it, for a refusal to quote, nil where a value brings it |
 
 ### Imaged
 
@@ -429,6 +435,28 @@ of their components
 | `bits` | `u8` | the width of a texel's component as the instructions read it |
 | `lanes` | `u8` | how many components the format stores |
 
+### Encoding
+
+```mach
+pub rec Encoding {
+    value: u32;
+    rows:  *u32;
+    count: u32;
+    why:   str;
+}
+```
+
+the instructions that may use an object whose type is or includes a float of one encoding, which an extension's
+validation rules state and the grammar does not. the instructions of an extended set are no rows of it, as they are
+uses by OpExtInst, which their own set's forms hold
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `value` | `u32` | the encoding, by its FPEncoding value |
+| `rows` | `*u32` | the core rows that may, by their index among the set's rows, sorted |
+| `count` | `u32` | how many rows |
+| `why` | `str` | the rule, for a refusal to quote |
+
 ## Functions
 
 ### format_of
@@ -438,6 +466,22 @@ pub fun format_of(at: *Format, len: u32, value: u32) opt[*Format]
 ```
 
 the format of value `value` among `at`'s `len` formats, sorted by value, none for a format with none, as Unknown
+
+### encoding_of
+
+```mach
+pub fun encoding_of(at: *Encoding, len: u32, value: u32) opt[*Encoding]
+```
+
+the encoding of value `value` among `at`'s `len` encodings, none for one no rule holds
+
+### encoding_admits
+
+```mach
+pub fun encoding_admits(e: *Encoding, row: u32) bool
+```
+
+whether the core row at `row` may use an object of encoding `e`
 
 ### typed_as
 

@@ -13,6 +13,9 @@ Uses types from [`masc.isa.spirv.typing`](typing.md).
 | Name | Type | Value | |
 | :--- | :--- | :--- | :--- |
 | `COUNT` | `u32` | `244` |  |
+| `ENCODINGS` | `[1]masc.isa.spirv.typing.Encoding` | `[1]typing.Encoding{...}` |  |
+| `ENCODING_COUNT` | `u32` | `1` |  |
+| `ENCODING_ROWS` | `[148]u32` | `[148]u32{...}` |  |
 | `FORMS` | `[334]masc.isa.spirv.typing.Form` | `[334]typing.Form{...}` |  |
 | `IMAGE_FORMATS` | `[41]masc.isa.spirv.typing.Format` | `[41]typing.Format{...}` |  |
 | `IMAGE_FORMAT_COUNT` | `u32` | `41` |  |
