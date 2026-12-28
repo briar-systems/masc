@@ -12,6 +12,7 @@ Uses types from [`masc.isa.spirv.typing`](typing.md).
 
 | Name | Type | Value | |
 | :--- | :--- | :--- | :--- |
+| `COMPOSITES` | `[1]masc.isa.spirv.typing.Composite` | `[1]typing.Composite{...}` |  |
 | `COUNT` | `u32` | `244` |  |
 | `ENCODINGS` | `[1]masc.isa.spirv.typing.Encoding` | `[1]typing.Encoding{...}` |  |
 | `ENCODING_COUNT` | `u32` | `1` |  |
