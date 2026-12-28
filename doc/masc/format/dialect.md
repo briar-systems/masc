@@ -44,8 +44,7 @@ Uses types from [`masc.core.stream`](../core/stream.md).
 | [`Symbols`](#symbols) | `tag` | how a dialect's text states a symbol's kind and size, which is what its format holds of them |
 | [`Copies`](#copies) | `tag` | where a format holds the copies of a merged definition (mink.model.merged) |
 | [`CopySections`](#copysections) | `rec` | the sections of a format whose copies are atoms, by what they hold, each a `segment,section` name |
-| [`Leading`](#leading) | `rec` | how a dialect states a section by its leader, the first symbol in the symbol table placed in it |
-| [`Apart`](#apart) | `tag` | how `.section` opens a section apart from every other of its name |
+| [`Leading`](#leading) | `rec` | how a dialect states a section by its leader, the first symbol in the symbol table placed in it, its attributes followed by a selection and the leader's name, as coff's `one_only, name` |
 | [`Dialect`](#dialect) | `rec` | the assembly dialect of a format, for one architecture or every one |
 
 | Functions | |
@@ -65,11 +64,11 @@ Uses types from [`masc.core.stream`](../core/stream.md).
 | `COFF_SECTIONS` | `Sections` | `Sections{...}` | the sections on coff, entered by the elf names, and kept whatever reaches them but as a selection states, as a linker drops only COMDATs |
 | `MACHO_COALESCED` | `str` | `"coalesced"` | the mach-o section type word of a section of coalesced definitions (mach-o/loader.h, S_COALESCED) |
 | `MACHO_COPIES` | `CopySections` | `CopySections{...}` | the sections mach-o holds coalesced definitions in, which ld64 names for each segment and its holdings |
-| `ELF` | `Dialect` | `Dialect{...}` | elf: `.L` local symbol names and `unique, N` sections |
-| `COFF_X86_64` | `Dialect` | `Dialect{...}` | coff for x86-64, aarch64 and arm64ec: `.L` private names, `.comm` aligned by a power of two as the gnu assembler's pe `.comm` is ("Using as", `.comm`), and sections apart by their leader |
+| `ELF` | `Dialect` | `Dialect{...}` | elf: `.L` local symbol names |
+| `COFF_X86_64` | `Dialect` | `Dialect{...}` | coff for x86-64, aarch64 and arm64ec: `.L` private names, `.comm` aligned by a power of two as the gnu assembler's pe `.comm` is ("Using as", `.comm`), and sections stated by their leader |
 | `COFF_AARCH64` | `Dialect` | `Dialect{...}` |  |
 | `COFF_ARM64EC` | `Dialect` | `Dialect{...}` |  |
-| `COFF_X86` | `Dialect` | `Dialect{...}` | coff for i386: `L` private names, `.comm` aligned by a power of two, and sections apart by their leader |
+| `COFF_X86` | `Dialect` | `Dialect{...}` | coff for i386: `L` private names, `.comm` aligned by a power of two, and sections stated by their leader |
 | `MACHO` | `Dialect` | `Dialect{...}` | mach-o: `L` private names, common storage aligned by a power of two, and no unique sections |
 | `SPIRV` | `Dialect` | `Dialect{...}` | a spir-v module: no labels or sections a source names, so the `.L` of the syntax's anonymous labels and no unique sections, and the text a module's instruction stream |
 | `WASM` | `Dialect` | `Dialect{...}` | a wasm module: no labels or sections a module's text names, so the `.L` of the syntax's anonymous labels and no unique sections, and the text a module's fields |
@@ -341,30 +340,16 @@ pub rec Leading {
 }
 ```
 
-how a dialect states a section by its leader, the first symbol in the symbol table placed in it
+how a dialect states a section by its leader, the first symbol in the symbol table placed in it, its attributes
+followed by a selection and the leader's name, as coff's `one_only, name`. it is the COMDAT a coff object holds a
+section in no group by where a link drops it unless something reaches it, the first of its name or not. it names no
+copy: mink reads the file back as a section in no group, and the assembler reads the text as a group of the rule signed
+by the symbol, which mink writes as the same COMDAT
 
 | Field | Type | |
 | :--- | :--- | :--- |
 | `rule` | `*mink.model.group.Rule` | the rule whose selection the attributes are followed by, then the leader |
 | `alone` | `fun(*mink.model.section.Kind, mink.model.section.Flags, *mink.model.section.Disposition) bool` | whether the format's writer makes a section of a kind, flags and disposition a COMDAT of its own by its leader, whatever other section has its name |
-
-### Apart
-
-```mach
-pub tag Apart: u8 {
-    none;
-    unique: str;
-    leader: *Leading;
-}
-```
-
-how `.section` opens a section apart from every other of its name
-
-| Case | Payload | |
-| :--- | :--- | :--- |
-| `none` |  | it keeps no two sections of one name apart |
-| `unique` | `str` | the word the attributes are followed by, then a number, which re-enters the section by its name and number, as elf's `unique, 1` |
-| `leader` | `*Leading` | its selection and leader, as coff's `one_only, name`, the NODUPLICATES COMDAT a coff object holds a section in no group by where a link drops it unless something reaches it, the first of its name or not. it names no copy: mink reads the file back as a section in no group, and the assembler reads the text as a group of the rule signed by the symbol, which mink writes as the same COMDAT |
 
 ### Dialect
 
@@ -376,7 +361,8 @@ pub rec Dialect {
     temporary: str;
     local:     str;
     weak:      *mink.model.symbol.Search;
-    apart:     Apart;
+    unique:    str;
+    leading:   *Leading;
     module:    *masc.core.stream.Module;
     sections:  *Sections;
     bridges:   *Bridges;
@@ -385,6 +371,7 @@ pub rec Dialect {
     comm:      Unit;
     lcomm:     Unit;
     copies:    Copies;
+    sectioned: opt[u32];
 }
 ```
 
@@ -398,7 +385,8 @@ the assembly dialect of a format, for one architecture or every one
 | `temporary` | `str` | the stem of the labels the assembler makes with no name, their number following, which starts with `private`, as `.Ltmp` |
 | `local` | `str` | the directive that binds a symbol locally, nil for a dialect whose text binds a symbol locally by binding it no other way, as coff's and mach-o's |
 | `weak` | `*mink.model.symbol.Search` | the search a bare weak symbol takes, nil for a dialect whose weak symbol is a definition. coff has no weak definition, a weak external naming a fallback and a search, so a bare weak symbol is made one searched for this way whose fallback is `.weak.<name>.default.<object>`, an external symbol the definition moves to, named after the object (`build.name_object`) |
-| `apart` | `Apart` | how `.section` opens a section apart from every other of its name |
+| `unique` | `str` | the word that opens a section apart from every other of its name, which `.section` ends in with a number after it, re-entering the section by its name and number, as `unique, 1`. nil for a dialect that keeps no two sections of one name apart |
+| `leading` | `*Leading` | how `.section` states a section by its leader, nil for a dialect that states none so |
 | `module` | `*masc.core.stream.Module` | how the text states an object of the format as the one module the format builds from it, where the text states no section, nil for a dialect whose text states sections |
 | `sections` | `*Sections` | how its text states a section |
 | `bridges` | `*Bridges` | how its text states the object's bridges, nil for a dialect whose objects carry none |
@@ -407,6 +395,7 @@ the assembly dialect of a format, for one architecture or every one
 | `comm` | `Unit` | what the alignment operand of its `.comm` counts |
 | `lcomm` | `Unit` | what the alignment operand of its `.lcomm` counts |
 | `copies` | `Copies` | where its objects hold the copies of a merged definition |
+| `sectioned` | `opt[u32]` | the key of the fact by which the format's reader states that a relocation's record names its target's section and not the symbol there, the relocation's index its value, as mach-o's local records do. none for a format whose records always name a symbol |
 
 ## Functions
 

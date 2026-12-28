@@ -50,8 +50,10 @@ Uses types from [`masc.core.operand`](../core/operand.md), [`masc.format.dialect
 | [`mark`](#mark) | a relocation of the set's fixup kind `fixup` at the cursor of the current section, naming `target`, as aarch64's `.tlsdesccall` marks the blr after it: a marker no bits hold, at the cursor, before any alignment between, and kept as `relocate` keeps one stated by itself, so one past every byte of its section is refused |
 | [`direct_count`](#direct_count) | how many relocations were stated by themselves (`relocate`) |
 | [`direct_at`](#direct_at) | the `k`-th relocation stated by itself, its section the one it was stated in |
-| [`relocation_name`](#relocation_name) | the name the object's format gives relocation kind `kind` for the architecture, the one `relocation_named` reads, none for a kind it maps no row to |
-| [`relocation_named`](#relocation_named) | the relocation kind the object's format names `name` for the architecture, as elf's `R_RISCV_32`, none when no row of its is so named |
+| [`relocation_name`](#relocation_name) | the name relocation kind `kind` is stated by for the object's format and the architecture, the one `relocation_named` reads, none for a kind the format maps no row to |
+| [`relocation_named`](#relocation_named) | the relocation kind stated by `name` for the object's format and the architecture (`kind_named`), none when it states none |
+| [`kind_name`](#kind_name) | the name `kind` is stated by under the relocation rows `l`: the format's, as elf's `R_RISCV_32`, where it reads back to the kind, and mink's own where it does not, as for a mach-o section offset, `secrel32`, which no record states, and for one of the widths mach-o's `ARM64_RELOC_UNSIGNED` names |
+| [`kind_named`](#kind_named) | the kind `name` states under the relocation rows `l`: the first the format names so, in order of its codes, else the one mink names so that a row writes, none when neither is |
 
 ---
 
@@ -420,8 +422,8 @@ the `k`-th relocation stated by itself, its section the one it was stated in
 pub fun relocation_name(b: *Builder, kind: *mink.model.reloc.Kind) opt[str]
 ```
 
-the name the object's format gives relocation kind `kind` for the architecture, the one `relocation_named` reads,
-none for a kind it maps no row to
+the name relocation kind `kind` is stated by for the object's format and the architecture, the one `relocation_named`
+reads, none for a kind the format maps no row to
 
 ### relocation_named
 
@@ -429,6 +431,25 @@ none for a kind it maps no row to
 pub fun relocation_named(b: *Builder, name: View) opt[*mink.model.reloc.Kind]
 ```
 
-the relocation kind the object's format names `name` for the architecture, as elf's `R_RISCV_32`, none when no row
-of its is so named
+the relocation kind stated by `name` for the object's format and the architecture (`kind_named`), none when it states
+none
+
+### kind_name
+
+```mach
+pub fun kind_name(l: *mink.reloc.row.Lookup, kind: *mink.model.reloc.Kind) opt[str]
+```
+
+the name `kind` is stated by under the relocation rows `l`: the format's, as elf's `R_RISCV_32`, where it reads back to
+the kind, and mink's own where it does not, as for a mach-o section offset, `secrel32`, which no record states, and for
+one of the widths mach-o's `ARM64_RELOC_UNSIGNED` names. none for a kind no row writes
+
+### kind_named
+
+```mach
+pub fun kind_named(l: *mink.reloc.row.Lookup, name: View) opt[*mink.model.reloc.Kind]
+```
+
+the kind `name` states under the relocation rows `l`: the first the format names so, in order of its codes, else the
+one mink names so that a row writes, none when neither is
 

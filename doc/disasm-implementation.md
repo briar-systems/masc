@@ -132,11 +132,12 @@ written as the directive that enters its kind by name, as `.text`, and is
 refused when no directive enters its kind. the first section of a name, a
 nameless one going by its directive's, is entered by it, and every later one
 of that name is opened apart by the dialect's unique number, as elf's
-`.section .text, "ax", @progbits, unique, 1`. coff has no such number: a
-section in no group that a link drops unless something reaches it is written
-by its leader, as `.section .text, "xr", one_only, name`, the first of its
-name or not, and one a link always keeps is written plain. a later section
-the dialect states no way apart is refused.
+`.section .text, "ax", @progbits, unique, 1` and coff's
+`.section .rdata, "dr", unique, 1`. a coff section in no group that a link
+drops unless something reaches it is written by its leader, as
+`.section .text, "xr", one_only, name`, the first of its name or not, and one
+a link always keeps is written plain. mach-o has no such number, so a later
+section of a name is refused there.
 the traits an object states are the caller's to give the assembler again,
 as they were the caller's to give, and `unwritten` reports them, as the abi
 row and trait rows the caller gives, so none is left out silently. the facts a format keys to itself, as an ELF section's type number, are the format's, which no

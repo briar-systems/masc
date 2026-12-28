@@ -83,7 +83,7 @@ python3 test/roundtrip.py out/linux-x86_64/debug/bin/masc \
 
 CI builds every target once, on linux, and round trips the objects of each,
 and mach-std's for riscv64. It then runs the program on each host it tests: it
-disassembles objects of every target, assembles the ELF ones again, and all
+disassembles objects of every target, assembles them again, and all
 hosts must write the same bytes. A pull request tests linux-x86_64. A release
 tests every host, and publishes the very files they ran.
 

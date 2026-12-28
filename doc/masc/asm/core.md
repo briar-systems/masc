@@ -24,7 +24,7 @@ an exclusion, since the builder states none.
 the grammar of `.section` and the directives that enter a section by its
 own name are the dialect's (`masc.format.dialect.Sections`): elf's above,
 mach-o's `segment,section, type, attributes`, whose type word mink's mach-o
-naming classifies, and coff's `"flags", selection, symbol`, whose flag
+naming classifies, and coff's `"flags", selection, symbol, unique, number`, whose flag
 letters and selection words are the dialect's rows and whose content word
 mink's coff naming classifies. each writes back as it reads, through
 `macho_header` and `coff_header`, so the listing and the disassembler spell
@@ -232,13 +232,14 @@ the first attribute that does. a section in a group is refused, as mach-o holds 
 ### coff_header
 
 ```mach
-pub fun coff_header(out: *std.collections.vector.Vector[u8], n: *mink.format.contract.Naming, d: *masc.format.dialect.Sections, name: View, kind: *mink.model.section.Kind, flags: mink.model.section.Flags, entsize: u64, group: opt[View], rule: *mink.model.group.Rule) err[Unwritten]
+pub fun coff_header(out: *std.collections.vector.Vector[u8], n: *mink.format.contract.Naming, d: *masc.format.dialect.Sections, name: View, kind: *mink.model.section.Kind, flags: mink.model.section.Flags, entsize: u64, group: opt[View], rule: *mink.model.group.Rule, unique: opt[str], number: u64) err[Unwritten]
 ```
 
 the `.section` line that reads back, under coff's naming `n` and the dialect's sections `d`, to a section named
 `name` of `kind`, `flags` and entries of `entsize`, in the comdat group `group` signs, kept by `rule`, appended to
 `out`, `group` naming the leader for an associative rule. an element size, which no coff header states, is refused but
-for a function table's, and so is a rule no selection word states
+for a function table's, and so is a rule no selection word states. `unique`, the dialect's word for it, and `number`
+open it apart from the others of its name, none for a section that needs no number
 
 ### named_section
 

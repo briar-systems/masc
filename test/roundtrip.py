@@ -22,10 +22,7 @@ import sys
 import tempfile
 
 # what masc is known to refuse, per system and step, each removed by the change that fixes it
-KNOWN = {
-    ('windows', 'disassemble'): 'two sections of one name, which the dialect keeps no two of apart',  # masc#817
-    ('darwin', 'assemble'): "the object's format names no kind of this relocation for the architecture",  # masc#817
-}
+KNOWN = {}
 
 
 def cstring(b, at):

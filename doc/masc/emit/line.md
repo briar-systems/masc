@@ -48,6 +48,7 @@ Uses types from [`masc.build.refusal`](../build/refusal.md), [`masc.build.state`
 | [`file_at`](#file_at) | the file at index `index` of the table, as it was stated |
 | [`mark_count`](#mark_count) | how many locations are attached |
 | [`mark_at`](#mark_at) | the location attached `i`th, with the label that places it |
+| [`put_unsigned`](#put_unsigned) | `value` appended to `out` in decimal |
 | [`put_string`](#put_string) | `v` appended to `out` in quotes as the assembler's strings read it back to its bytes: a quote and a backslash after a backslash, a control byte and delete as `\` and three octal digits, every other byte as itself |
 | [`put_file`](#put_file) | `.file index "directory" "name" md5 0x...` appended to `out` as a line, the directory left out when it is empty and the checksum when there is none, which the assembler's `.file` reads back to `s` at `index` of the table |
 | [`put_loc`](#put_loc) | `.loc file line column` and its flags appended to `out` as a line, is_stmt and isa only where they differ from what `spoken` holds, which it is left at, so the assembler's `.loc` reads the line back to `loc` |
@@ -225,6 +226,18 @@ pub fun mark_at(l: *Lines, i: usize) *Mark
 ```
 
 the location attached `i`th, with the label that places it
+
+### put_unsigned
+
+```mach
+pub fun put_unsigned(out: *std.collections.vector.Vector[u8], value: u64) bool
+```
+
+`value` appended to `out` in decimal
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | whether `out` grew to hold it |
 
 ### put_string
 

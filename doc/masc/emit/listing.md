@@ -44,13 +44,15 @@ directive that enters its kind by name, as `.text`, and reads back named as
 that directive spells it, and one whose kind no directive enters is refused.
 the first section of a name is entered by it, and every later one of that
 name is opened apart by the dialect's unique number, as elf's
-`.section .text, "ax", @progbits, unique, 1`, so the text reads back to as
-many sections as the builder holds. a section in no group that a link drops
+`.section .text, "ax", @progbits, unique, 1` and coff's
+`.section .rdata, "dr", unique, 1`, so the text reads back to as many
+sections as the builder holds. a section in no group that a link drops
 unless something reaches it is stated on coff, whose plain sections a link
 always keeps, by its leader, the first symbol placed in it, as
 `.section .text, "xr", one_only, name`, whether or not another has its
-name, and one no symbol leads is plain, as its object holds it. a dialect
-that keeps no two sections of one name apart refuses the later one. a copy
+name, and one no symbol leads, or that holds nothing, is plain, as its
+object holds it. a dialect with no unique number, as mach-o's, refuses the
+later section of a name. a copy
 of a merged definition is written as the format holds it: on elf and coff
 its own section in the group its copy signature signs, on mach-o an atom of
 the coalesced section of its kind, its type word `coalesced`, its symbol a
