@@ -126,7 +126,9 @@ characteristics, a section's characteristics its flags do not give, what its
 definition states apart from the bytes, a symbol's storage class and type, and
 the function definition record GNU as writes. The record is noted and never
 written, as assemblers disagree on which functions have one and no link reads
-it:
+it. So are the mapping symbols of an AArch64 object, the `$x` GNU as puts where
+code starts: the disassembler reads the section by them and never prints them as
+labels, and masc writes none into a COFF object, where nothing needs them:
 
 ```
 note[disasm.unwritten] the text does not state 6 function definition records (a.o)

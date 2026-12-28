@@ -68,6 +68,7 @@ Uses types from [`masc.core.stream`](../core/stream.md).
 | `MACHO_COALESCED` | `str` | `"coalesced"` | the mach-o section type word of a section of coalesced definitions (mach-o/loader.h, S_COALESCED) |
 | `MACHO_COPIES` | `CopySections` | `CopySections{...}` | the sections mach-o holds coalesced definitions in, which ld64 names for each segment and its holdings |
 | `UNKNOWN_FACT` | `Unstated` | `Unstated{...}` | what a fact of a dialect that names those its text leaves out is called when it is of no kind the dialect names |
+| `MAPPING_SYMBOL` | `Unstated` | `Unstated{...}` | what a mapping symbol is called where its pair does not expect one, so the text leaves it out for good |
 | `ELF` | `Dialect` | `Dialect{...}` | elf: `.L` local symbol names |
 | `COFF_X86_64` | `Dialect` | `Dialect{...}` | coff for x86-64, aarch64 and arm64ec: `.L` private names, `.comm` aligned by a power of two as the gnu assembler's pe `.comm` is ("Using as", `.comm`), and sections stated by their leader |
 | `COFF_AARCH64` | `Dialect` | `Dialect{...}` |  |

@@ -370,7 +370,7 @@ the state of one disassembly
 | `refs` | `std.collections.vector.Vector[u32]` | per handle, less one, how many relocations name it |
 | `branches` | `std.collections.vector.Vector[Branch]` | the instructions the assembler may write shorter than the object holds them, in place order |
 | `here` | `u32` | the label a PAIR attempt's sequence binds at its first instruction |
-| `mapping` | `opt[*mink.format.pair.Mapping]` | the mapping symbols the text's assembler writes, none where the pair of its format states none |
+| `mapping` | `opt[*mink.format.pair.Mapping]` | the mapping symbols the object may hold, none where the pair of its format states none |
 | `mi` | `usize` | the next mapping symbol to read |
 | `headed` | `bool` | whether a section's text opens with the directive that enters it, which a module's stream has none of |
 | `stating` | `u8` | what the statement being tried may leave to `.reloc`: NONE_STATED, the relocations no operand of it takes (UNTAKEN_STATED), or every relocation (ALL_STATED) |

@@ -56,7 +56,7 @@ Uses types from [`masc.build.stats`](build/stats.md), [`masc.core.mode`](core/mo
 | [`object_name`](#object_name) | the object's name, empty until `name_object` names it |
 | [`name_object`](#name_object) | the object named `name`, which its maker states is no other object's in a link, as the path a link reads it from or the module it is built from |
 | [`output`](#output) | the builder's object, whose names are the builder's, lent until `take` or `dnit` |
-| [`mapping_of`](#mapping_of) | the mapping symbols an object of `arch` in `format` holds, as mink's pair of them states them |
+| [`mapping_of`](#mapping_of) | the mapping symbols an object of `arch` in `format` may hold, as mink's pair of them states them, whether or not the pair expects them |
 | [`set_of`](#set_of) | the set the builder encodes over |
 | [`arch_of`](#arch_of) | the architecture of the builder's object |
 | [`format_of`](#format_of) | the format of the builder's object |
@@ -167,8 +167,8 @@ names a label by `label_of`, and once finished the caller may add to it what the
 pub fun mapping_of(formats: *mink.format.registry.Registry, arch: *mink.catalog.arch.Arch, format: *mink.catalog.format.Format) opt[*mink.format.pair.Mapping]
 ```
 
-the mapping symbols an object of `arch` in `format` holds, as mink's pair of them states them. a format that states
-nothing for the architecture marks nothing
+the mapping symbols an object of `arch` in `format` may hold, as mink's pair of them states them, whether or not the
+pair expects them. a format that states nothing for the architecture marks nothing
 
 ### set_of
 

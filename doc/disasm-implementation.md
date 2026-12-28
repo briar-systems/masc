@@ -46,7 +46,8 @@ instruction may start.
 a mapping symbol, as elf's `$x` and `$d` where mink's pair of the dialect's
 format and the object's architecture states them (`mink.format.pair.Mapping`), is a fact of its section and
 place and never a label: the assembler writes them again where the code and
-data it reads back start. a range a data mark starts prints as data, and one
+data it reads back start. where the pair does not expect them, as coff's `$x` for
+aarch64, the assembler writes none and the count left out is noted. a range a data mark starts prints as data, and one
 a code mark starts is decoded, in any section, so a `$d` over data in
 `.text` reads back as that data. a code mark that names the selection its
 code was written under, as risc-v's `$xrv64i2p1_c2p0`, reads the
