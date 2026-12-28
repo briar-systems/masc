@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.9] - 2026-12-28
+
+### Added
+
+- The SPIR-V typings state the version from which `OpSelect` takes a composite other than a vector, and which operand is then a scalar, as `Typing.composite` (#842).
+- `masc disassemble` notes on stderr what the text of a COFF object does not state, a line for each kind with how many there are: the file's timestamp and characteristics, a section's characteristics, checksum, number and length, a symbol's storage class and type, function definition records and mapping symbols. `-q` drops the notes (#843).
+
+### Changed
+
+- masc requires mink `^0.11.9`.
+- An AArch64 COFF object's `$x` is read as a mapping symbol and no longer printed as a label. `$d` marks data in its code, which is printed as bytes (#843).
+
+### Fixed
+
+- An AArch64 COFF object with more than one `$x`, as GNU as writes, was refused as "two symbols of one name" (#843).
+
 ## [0.10.8] - 2026-12-28
 
 ### Added
