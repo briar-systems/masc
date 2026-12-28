@@ -120,6 +120,18 @@ A link directive the object carries, as COFF's `.drectve` or ELF's `.deplibs`
 states a library to link or a symbol to export, is noted alike, a line each.
 Only a warning has a spelling.
 
+What a COFF object records that the text has no form for is noted too, a line
+for each kind with how many there are: the file's timestamp and
+characteristics, a section's characteristics its flags do not give, what its
+definition states apart from the bytes, a symbol's storage class and type, and
+the function definition record GNU as writes. The record is noted and never
+written, as assemblers disagree on which functions have one and no link reads
+it:
+
+```
+note[disasm.unwritten] the text does not state 6 function definition records (a.o)
+```
+
 `-q` drops these notes. What the text cannot state at all is refused with
 `disasm.refused`, naming the section and offset, with nothing printed: a
 group that is no comdat group or whose signature is empty, a link-order

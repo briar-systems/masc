@@ -40,6 +40,7 @@ Uses types from [`masc.build.refusal`](../build/refusal.md), [`masc.core.diagnos
 | [`unprinted`](#unprinted) | the refusal `f` to disassemble the object `o` of the file `name`, and the section or the place in the module its format builds it was found at |
 | [`unwritten_abi`](#unwritten_abi) | the conventions of the object the file `name` holds, the abi row `abi`, which its text does not state, as the note that --abi gives the assembler them again |
 | [`unwritten_trait`](#unwritten_trait) | the trait row `row` of the object the file `name` holds, which its text does not state, as the note naming its axis and value and who gives it the assembler again |
+| [`unwritten_facts`](#unwritten_facts) | the `count` facts of one kind the object the file `name` holds, which its text does not state, as the note naming them |
 | [`unwritten_directive`](#unwritten_directive) | the link directive `w` of the object `o` the file `name` holds, which its text does not state, as the note naming its kind and its text, or its symbol where it has no text |
 
 ---
@@ -190,6 +191,18 @@ pub fun unwritten_trait(t: *masc.tool.text.Text, name: str, row: *mink.catalog.t
 
 the trait row `row` of the object the file `name` holds, which its text does not state, as the note naming its axis
 and value and who gives it the assembler again
+
+### unwritten_facts
+
+```mach
+pub fun unwritten_facts(t: *masc.tool.text.Text, name: str, count: u64, noun: str)
+```
+
+the `count` facts of one kind the object the file `name` holds, which its text does not state, as the note naming them
+
+| Parameter | |
+| :--- | :--- |
+| `noun` | what that many of the kind are called |
 
 ### unwritten_directive
 
