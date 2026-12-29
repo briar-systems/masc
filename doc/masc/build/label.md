@@ -34,6 +34,8 @@ Uses types from [`masc.core.operand`](../core/operand.md), [`masc.format.dialect
 | [`entered`](#entered) | whether `l` is stated an alternate entry (`enter`), false for a label of another builder |
 | [`retain`](#retain) | `l` stated a symbol a link keeps though nothing reaches it, and all of its atom with it, as mach-o's `.no_dead_strip` |
 | [`retained`](#retained) | whether `l` is stated a symbol a link keeps unreferenced (`retain`), false for a label of another builder |
+| [`mark_symbol`](#mark_symbol) | `l` marked as the directive of `k` states (`dialect.Marking`), a row of the builder's dialect, as mach-o's `.weak_def_can_be_hidden` |
+| [`marks`](#marks) | the bits `l` is marked by (`mark_symbol`), 0 for none and for a label of another builder |
 | [`define`](#define) | place `l` at the cursor of the current section |
 | [`placed_here`](#placed_here) | the label placed last when it is at the cursor of the current section, nothing written after it, as a function's label is where `.cfi_startproc` begins its frame |
 | [`copy_started`](#copy_started) | the copy signature of the copy `l` starts an atom of, where the dialect holds copies as atoms (`section.copy`), none for a label that starts none |
@@ -282,6 +284,23 @@ pub fun retained(b: *Builder, l: Label) bool
 ```
 
 whether `l` is stated a symbol a link keeps unreferenced (`retain`), false for a label of another builder
+
+### mark_symbol
+
+```mach
+pub fun mark_symbol(b: *Builder, l: Label, k: *masc.format.dialect.Marking) err[Refusal]
+```
+
+`l` marked as the directive of `k` states (`dialect.Marking`), a row of the builder's dialect, as mach-o's
+`.weak_def_can_be_hidden`. a label in the private spelling is no symbol, so nothing marks it
+
+### marks
+
+```mach
+pub fun marks(b: *Builder, l: Label) u64
+```
+
+the bits `l` is marked by (`mark_symbol`), 0 for none and for a label of another builder
 
 ### define
 

@@ -206,7 +206,9 @@ returns to the section before the current one.
 - Mach-O: the name as `segment,section`, then `type, attribute+attribute`.
   The types are the S_ section types spelled in lower case, as `regular`,
   `zerofill` or `cstring_literals`, and the attributes read are
-  `pure_instructions` and `debug`.
+  `pure_instructions` and `debug`, `no_dead_strip` for a section a linker
+  keeps when nothing reaches it, and `live_support` for one it keeps piece by
+  piece while what each piece refers to is kept.
 - COFF: `"flags", selection, symbol, unique, number`. The flag letters are
   `x` code, `d` initialized data, `b` uninitialized data, `i` link information, `w`
   writable, `r` read only, `D` dropped by the link and `n` removed by the
@@ -256,6 +258,10 @@ and is one already.
 `.no_dead_strip name, ...` states Mach-O symbols a linker keeps when nothing
 reaches them, with the piece each lies in. A name the object does not define is
 an undefined symbol of it.
+
+`.weak_def_can_be_hidden name` states a weak Mach-O definition whose address
+nothing compares, so a linker may leave it out of what the image exports. The
+name needs a `.globl` and a definition.
 
 `.build_version macos, major, minor[, update]` states the oldest macOS a Mach-O
 object runs on, and `sdk_version major, minor[, update]` after it on the same

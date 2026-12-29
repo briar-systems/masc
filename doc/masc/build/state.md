@@ -147,6 +147,7 @@ pub rec Spec {
     flags:       mink.model.section.Flags;
     disposition: *mink.model.section.Disposition;
     entsize:     u64;
+    attributes:  u64;
     apart:       bool;
     priority:    opt[u32];
 }
@@ -161,6 +162,7 @@ what a new section is
 | `flags` | `mink.model.section.Flags` | the flags it carries, its kind's or more |
 | `disposition` | `*mink.model.section.Disposition` | how garbage collection treats it |
 | `entsize` | `u64` | the size of each entry of a section of entries, as strings to merge, 0 for none |
+| `attributes` | `u64` | the bits of the format's own its attributes state past its flags (`dialect.Attribute`), 0 for none |
 | `apart` | `bool` | whether a section is kept apart from the others of its name or key, never found by it and re-entered by the handle `make` returns alone |
 | `priority` | `opt[u32]` | where a table of functions the loader runs orders among the tables of its kind, a lower one first, none for one of no priority and for every other section |
 
@@ -488,6 +490,7 @@ pub rec Area {
     flags:       mink.model.section.Flags;
     disposition: *mink.model.section.Disposition;
     entsize:     u64;
+    attributes:  u64;
     align:       u64;
     bits:        bool;
     code:        bool;
@@ -516,6 +519,7 @@ a section's state
 | `flags` | `mink.model.section.Flags` | the flags it carries |
 | `disposition` | `*mink.model.section.Disposition` | how garbage collection treats it |
 | `entsize` | `u64` | the size of each of its entries, 0 for none |
+| `attributes` | `u64` | the bits of the format's own its attributes state (`dialect.Attribute`), 0 for none |
 | `align` | `u64` | the largest alignment asked of it, 1 for none |
 | `bits` | `bool` | whether it holds bytes, from its kind's roles |
 | `code` | `bool` | whether it holds code, from its flags |
@@ -625,6 +629,7 @@ pub rec Mark {
     address:   bool;
     entry:     bool;
     retained:  bool;
+    marks:     u64;
 }
 ```
 
@@ -649,6 +654,7 @@ a label's state
 | `address` | `bool` | whether its address is significant (`build.addressed`), which its symbol carries whenever it is made |
 | `entry` | `bool` | whether it is stated an alternate entry (`label.enter`), so it starts no atom |
 | `retained` | `bool` | whether a link keeps it unreferenced (`label.retain`) |
+| `marks` | `u64` | the bits of the format's own it is marked by (`label.mark_symbol`) |
 
 ### Release
 
@@ -1439,6 +1445,7 @@ pub rec Opened {
     flags:       mink.model.section.Flags;
     disposition: *mink.model.section.Disposition;
     entsize:     u64;
+    attributes:  u64;
 }
 ```
 
@@ -1451,6 +1458,7 @@ what a section was opened as, its name aside the rest of its spec
 | `flags` | `mink.model.section.Flags` | the flags it carries |
 | `disposition` | `*mink.model.section.Disposition` | how garbage collection treats it |
 | `entsize` | `u64` | the size of each of its entries, 0 for none |
+| `attributes` | `u64` | the bits of the format's own its attributes state, 0 for none |
 
 ### StatedFact
 

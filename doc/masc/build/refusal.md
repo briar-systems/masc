@@ -128,6 +128,9 @@ Uses types from [`masc.core.field`](../core/field.md), [`masc.core.state`](../co
 | `ENTRY_STARTS` | `str` | `"alternate entry placed where a symbol must start an atom of its own"` |  |
 | `ENTRY_PLACED` | `str` | `"alternate entry at no place in a section"` |  |
 | `NO_RETAIN` | `str` | `"symbol kept unreferenced in a format that keeps only sections so"` |  |
+| `NO_MARK` | `str` | `"symbol marked in a way the format has no bits for"` |  |
+| `MARK_DEFINITION` | `str` | `"mark of a definition other objects see on a symbol that is none"` |  |
+| `NO_ATTRIBUTES` | `str` | `"section attribute the format has no bits for"` |  |
 | `PRIVATE_RETAIN` | `str` | `"private label kept unreferenced, which is no symbol of the object"` |  |
 | `NO_RELEASE` | `str` | `"system version in a format that states none"` |  |
 | `VERSION_ZERO` | `str` | `"version whose major number is zero, which no directive states"` |  |
