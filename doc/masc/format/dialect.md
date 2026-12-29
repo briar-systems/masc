@@ -48,12 +48,14 @@ Uses types from [`masc.core.stream`](../core/stream.md).
 | [`Leading`](#leading) | `rec` | how a dialect states a section by its leader, the first symbol in the symbol table placed in it, its attributes followed by a selection and the leader's name, as coff's `one_only, name` |
 | [`Unstated`](#unstated) | `rec` | a kind of fact the format's reader keeps of an object that the dialect's text states nothing of |
 | [`Unstateds`](#unstateds) | `rec` | the kinds of fact a dialect's text states nothing of, in the order they are told |
+| [`Versioned`](#versioned) | `rec` | how the objects of a format state that an older command holds the version of the system they are built for |
 | [`Dialect`](#dialect) | `rec` | the assembly dialect of a format, for one architecture or every one |
 
 | Functions | |
 | :--- | :--- |
 | [`macho_mapped`](#macho_mapped) | the neutral flags a mach-o section of the segment `name` names holds before its attributes: allocated, and writable in a segment its layout maps writable, the writability mink's reader takes from the segment |
 | [`unit_operand`](#unit_operand) | the alignment operand that states a boundary of `align` bytes, a power of two, in unit `u` |
+| [`states_version`](#states_version) | whether a directive can state the version `v`, as clang takes none whose major number is zero |
 | [`of`](#of) | the dialect of `f` for `a`, none for a format and architecture whose dialect masc does not state |
 
 ---
@@ -424,6 +426,22 @@ the kinds of fact a dialect's text states nothing of, in the order they are told
 | `made` | `*u32` | the keys of the facts that name, as their value, a section the assembler makes again from the object's traits, as elf's GNU property note. such a fact leaves nothing out |
 | `mades` | `usize` | how many keys there are |
 
+### Versioned
+
+```mach
+pub rec Versioned {
+    kind:    Unstated;
+    command: u64;
+}
+```
+
+how the objects of a format state that an older command holds the version of the system they are built for
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `kind` | `Unstated` | the kind of fact that states it |
+| `command` | `u64` | the fact's value, the number of the older command |
+
 ### Dialect
 
 ```mach
@@ -445,6 +463,7 @@ pub rec Dialect {
     lcomm:     Unit;
     copies:    Copies;
     sectioned: opt[u32];
+    versioned: *Versioned;
     unstated:  Unstateds;
 }
 ```
@@ -470,6 +489,7 @@ the assembly dialect of a format, for one architecture or every one
 | `lcomm` | `Unit` | what the alignment operand of its `.lcomm` counts |
 | `copies` | `Copies` | where its objects hold the copies of a merged definition |
 | `sectioned` | `opt[u32]` | the key of the fact by which the format's reader states that a relocation's record names its target's section and not the symbol there, the relocation's index its value, as mach-o's local records do. none for a format whose records always name a symbol |
+| `versioned` | `*Versioned` | how its objects state the version of the system they are built for by an older command, nil for a dialect whose text states no such version |
 | `unstated` | `Unstateds` | the kinds of fact its text states nothing of, none for a dialect that does not name them |
 
 ## Functions
@@ -497,6 +517,14 @@ the alignment operand that states a boundary of `align` bytes, a power of two, i
 | `u` | what the operand counts |
 | `align` | the boundary in bytes |
 | **returns** | the operand's value |
+
+### states_version
+
+```mach
+pub fun states_version(v: mink.catalog.os.Version) bool
+```
+
+whether a directive can state the version `v`, as clang takes none whose major number is zero
 
 ### of
 

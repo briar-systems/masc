@@ -35,6 +35,7 @@ Uses types from [`masc.build.stats`](stats.md), [`masc.core.field`](../core/fiel
 | [`Bridged`](#bridged) | `rec` | the thunk that bridges a symbol between the two conventions of an image holding code of two, as an arm64ec object pairs a function with its entry thunk, each label a symbol of the object in its own right |
 | [`Value`](#value) | `tag` | a label's value when it is not placed |
 | [`Mark`](#mark) | `rec` | a label's state |
+| [`Release`](#release) | `rec` | the system an object is built for and the versions it states (`build.release`) |
 | [`Copied`](#copied) | `rec` | a copy of a merged definition the object holds (mink.model.merged) |
 | [`Aim`](#aim) | `tag` | what a relocation names |
 | [`Waiting`](#waiting) | `rec` | a place waiting for the next instruction or data of a section |
@@ -649,6 +650,26 @@ a label's state
 | `entry` | `bool` | whether it is stated an alternate entry (`label.enter`), so it starts no atom |
 | `retained` | `bool` | whether a link keeps it unreferenced (`label.retain`) |
 
+### Release
+
+```mach
+pub rec Release {
+    env:     *mink.catalog.os.Env;
+    version: mink.catalog.os.Version;
+    sdk:     opt[mink.catalog.os.Version];
+    minimum: bool;
+}
+```
+
+the system an object is built for and the versions it states (`build.release`)
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `env` | `*mink.catalog.os.Env` | the environment of the system, as macos |
+| `version` | `mink.catalog.os.Version` | the oldest version of the system the object runs on |
+| `sdk` | `opt[mink.catalog.os.Version]` | the version of the SDK it was built with, none for none stated |
+| `minimum` | `bool` | whether the format's older command states them, mach-o's minimum version command of the system |
+
 ### Copied
 
 ```mach
@@ -869,6 +890,7 @@ pub rec Builder {
     placings:  u32;
     atoms:     std.collections.vector.Vector[Atom];
     copies:    std.collections.vector.Vector[Copied];
+    release:   opt[Release];
     signified: bool;
     dialect:   *masc.format.dialect.Dialect;
     stats:     *masc.build.stats.Stats;
@@ -948,6 +970,7 @@ reads a builder through their calls, as `masc.build.set_of` or `masc.build.label
 | `placings` | `u32` | how many times a label has been placed, the order the next is placed in |
 | `atoms` | `std.collections.vector.Vector[Atom]` | the exposed placed labels that are no alternate entry by section, fragment and the order placed, where the format's files are cut at their symbols (`contract.Cut.symbols`), made by each layout |
 | `copies` | `std.collections.vector.Vector[Copied]` | the copies of merged definitions the object holds, one per copy signature, in the order first opened |
+| `release` | `opt[Release]` | the system and versions the object is built for, none until a source states them (`build.release`) |
 | `signified` | `bool` | whether a source states which symbols' addresses are significant (`build.signify`), so the finished object states its significance |
 | `dialect` | `*masc.format.dialect.Dialect` | the assembly dialect of the object's format and architecture, which spells the labels the builder names, nil for a format masc states no dialect of |
 | `stats` | `*masc.build.stats.Stats` | where the layout and encode times are recorded, nil to measure nothing |

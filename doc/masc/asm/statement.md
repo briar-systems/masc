@@ -11,7 +11,7 @@ the mach-o and coff section headers are that module's too.
 
 Source: [`src/asm/statement.mach`](../../../src/asm/statement.mach)
 
-Uses types from [`masc.core.source`](../core/source.md).
+Uses types from [`masc.build.state`](../build/state.md), [`masc.core.source`](../core/source.md).
 
 | Type | | |
 | :--- | :--- | :--- |
@@ -39,6 +39,7 @@ Uses types from [`masc.core.source`](../core/source.md).
 | [`function_definition`](#function_definition) | the coff definition that types `symbol` of storage class `class` a function |
 | [`common`](#common) | the `.comm` of `symbol`, of `size` bytes, its alignment as the dialect's operand states it |
 | [`elf_section`](#elf_section) | the `.section` line of the elf grammar stating `e` |
+| [`release`](#release) | the directive that states the system and versions `r` of the object: mach-o's `.macosx_version_min` for its older command, else `.build_version` |
 | [`copy`](#copy) | the `.copy name, identity` a copy signed `signature` is stated by |
 | [`bridge_section`](#bridge_section) | the section the dialect states bridges in, `name`, entered |
 | [`bridge`](#bridge) | one bridge: the index of the symbol it serves, that of its thunk, and the type word `code` of its role in the dialect's four-byte data directive `datum` |
@@ -247,6 +248,15 @@ pub fun elf_section(s: *Sink, e: *Elf)
 ```
 
 the `.section` line of the elf grammar stating `e`
+
+### release
+
+```mach
+pub fun release(s: *Sink, r: *masc.build.state.Release)
+```
+
+the directive that states the system and versions `r` of the object: mach-o's `.macosx_version_min` for its older
+command, else `.build_version`
 
 ### copy
 
