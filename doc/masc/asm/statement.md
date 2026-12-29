@@ -11,7 +11,7 @@ the mach-o and coff section headers are that module's too.
 
 Source: [`src/asm/statement.mach`](../../../src/asm/statement.mach)
 
-Uses types from [`masc.build.state`](../build/state.md), [`masc.core.source`](../core/source.md).
+Uses types from [`masc.build.state`](../build/state.md), [`masc.core.source`](../core/source.md), [`masc.format.dialect`](../format/dialect.md).
 
 | Type | | |
 | :--- | :--- | :--- |
@@ -32,6 +32,7 @@ Uses types from [`masc.build.state`](../build/state.md), [`masc.core.source`](..
 | [`put_section_name`](#put_section_name) | the section or group name `name` appended, bare or as a string |
 | [`word`](#word) | the statement of the one word `word` |
 | [`symbol_directive`](#symbol_directive) | the directive `name` opened on the symbol `symbol`, for the caller to end |
+| [`marks`](#marks) | the directives of the dialect `d` for `a` that mark the symbol `symbol` by the bits `bits` (`dialect.Marking`) |
 | [`directive_head`](#directive_head) | directive `d` of the dialect opened as a statement, its name and its word |
 | [`directive_line`](#directive_line) | directive `d` of the dialect written as a whole statement |
 | [`restatement`](#restatement) | the restatement `d` opened up to where the selection it states is written, after a comma when it has a word |
@@ -192,6 +193,14 @@ pub fun symbol_directive(s: *Sink, name: str, symbol: View)
 ```
 
 the directive `name` opened on the symbol `symbol`, for the caller to end
+
+### marks
+
+```mach
+pub fun marks(s: *Sink, d: *masc.format.dialect.Dialect, a: *mink.catalog.arch.Arch, bits: u64, symbol: View)
+```
+
+the directives of the dialect `d` for `a` that mark the symbol `symbol` by the bits `bits` (`dialect.Marking`)
 
 ### directive_head
 

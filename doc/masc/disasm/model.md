@@ -290,6 +290,8 @@ pub rec Disasm {
     restated:   std.collections.vector.Vector[Restated];
     sectioned:  std.collections.vector.Vector[bool];
     stands:     std.collections.vector.Vector[u32];
+    marking:    std.collections.vector.Vector[u64];
+    attributed: std.collections.vector.Vector[u64];
     unnamed:    std.collections.vector.Vector[bool];
     line_table: opt[str];
     object:     View;
@@ -361,6 +363,8 @@ the state of one disassembly
 | `restated` | `std.collections.vector.Vector[Restated]` | per section, the keyed directive a coff literal comdat is restated by, none for any other section |
 | `sectioned` | `std.collections.vector.Vector[bool]` | per relocation, whether its record names its target's section and not the symbol there (`dialect.Dialect`) |
 | `stands` | `std.collections.vector.Vector[u32]` | per symbol, the handle of the label that stands for a restated literal's leader, 0 for any other symbol |
+| `marking` | `std.collections.vector.Vector[u64]` | per symbol, the bits of the format's own its text marks it by (`dialect.Marking`), 0 for none |
+| `attributed` | `std.collections.vector.Vector[u64]` | per section, the bits of the format's own its text's attributes state (`dialect.Attribute`), 0 for none |
 | `unnamed` | `std.collections.vector.Vector[bool]` | per symbol, whether the text states it by an anchor as it does a nameless one, its own name shared |
 | `line_table` | `opt[str]` | the name the text refers to the line table by, none for a format with no line table section |
 | `object` | `View` | the object's name its folded defaults are named after, which the text states by `.object`, empty for none |

@@ -35,8 +35,8 @@ Uses types from [`masc.core.stream`](../core/stream.md).
 | [`Letters`](#letters) | `rec` | letters as a pointer to rows and a count |
 | [`Selection`](#selection) | `rec` | a comdat selection word of a coff `.section` and the group rule it keeps |
 | [`Selections`](#selections) | `rec` | selections as a pointer to rows and a count |
-| [`Attribute`](#attribute) | `rec` | an attribute word of a mach-o `.section` and the neutral flags it sets and clears of a section's, which start allocated, and which classify it with its type word |
-| [`Attributes`](#attributes) | `rec` | attributes as a pointer to rows and a count |
+| [`Attribute`](#attribute) | `rec` | an attribute word of a mach-o `.section` and what it states of the section |
+| [`Attributes`](#attributes) | `rec` | attributes as a pointer to rows and a count, and the kind of fact that holds a section's bits of their own, whose value is the section's index in the high word and the bits in the low |
 | [`Words`](#words) | `rec` | type words as a pointer to words and a count |
 | [`Unit`](#unit) | `tag` | what the alignment operand of a common storage directive counts |
 | [`Sections`](#sections) | `rec` | how a dialect's text states a section |
@@ -49,6 +49,8 @@ Uses types from [`masc.core.stream`](../core/stream.md).
 | [`Unstated`](#unstated) | `rec` | a kind of fact the format's reader keeps of an object that the dialect's text states nothing of |
 | [`Unstateds`](#unstateds) | `rec` | the kinds of fact a dialect's text states nothing of, in the order they are told |
 | [`Versioned`](#versioned) | `rec` | how the objects of a format state that an older command holds the version of the system they are built for |
+| [`Marking`](#marking) | `rec` | a directive that marks a symbol by bits of the format's own, which the neutral symbol has no field for |
+| [`Markings`](#markings) | `rec` | markings as a pointer to rows and a count, and the fact a format's neutral object holds a symbol's bits by |
 | [`Dialect`](#dialect) | `rec` | the assembly dialect of a format, for one architecture or every one |
 
 | Functions | |
@@ -56,6 +58,9 @@ Uses types from [`masc.core.stream`](../core/stream.md).
 | [`macho_mapped`](#macho_mapped) | the neutral flags a mach-o section of the segment `name` names holds before its attributes: allocated, and writable in a segment its layout maps writable, the writability mink's reader takes from the segment |
 | [`unit_operand`](#unit_operand) | the alignment operand that states a boundary of `align` bytes, a power of two, in unit `u` |
 | [`states_version`](#states_version) | whether a directive can state the version `v`, as clang takes none whose major number is zero |
+| [`marking_of`](#marking_of) | the marking of the dialect `d` a directive `name` states on architecture `a`, nil for none |
+| [`marked_by`](#marked_by) | the first marking of the dialect `d` for `a` among the bits `bits`, nil when they hold none |
+| [`attribute_bits`](#attribute_bits) | the bits every attribute word of the sections `s` states together |
 | [`of`](#of) | the dialect of `f` for `a`, none for a format and architecture whose dialect masc does not state |
 
 ---
@@ -73,6 +78,7 @@ Uses types from [`masc.core.stream`](../core/stream.md).
 | `MAPPING_SYMBOL` | `Unstated` | `Unstated{...}` | what a mapping symbol is called where its pair does not expect one, so the text leaves it out for good |
 | `PLATFORM_VERSION` | `Unstated` | `Unstated{...}` | what the neutral object holds in a field of its own that the text of a dialect that names those it leaves out has no line for, so their keys are none: the versions of the system and of the SDK the object was built for |
 | `SDK_VERSION` | `Unstated` | `Unstated{...}` |  |
+| `WEAK_DEF_CAN_BE_HIDDEN` | `str` | `".weak_def_can_be_hidden"` |  |
 | `ELF` | `Dialect` | `Dialect{...}` | elf: `.L` local symbol names |
 | `COFF_X86_64` | `Dialect` | `Dialect{...}` | coff for x86-64, aarch64 and arm64ec: `.L` private names, `.comm` aligned by a power of two as the gnu assembler's pe `.comm` is ("Using as", `.comm`), and sections stated by their leader |
 | `COFF_AARCH64` | `Dialect` | `Dialect{...}` |  |
@@ -187,14 +193,23 @@ selections as a pointer to rows and a count
 
 ```mach
 pub rec Attribute {
-    word:   str;
-    sets:   mink.model.section.Flags;
-    clears: mink.model.section.Flags;
+    word:    str;
+    sets:    mink.model.section.Flags;
+    clears:  mink.model.section.Flags;
+    carried: bool;
+    bits:    u64;
 }
 ```
 
-an attribute word of a mach-o `.section` and the neutral flags it sets and clears of a section's, which start
-allocated, and which classify it with its type word
+an attribute word of a mach-o `.section` and what it states of the section
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `word` | `str` | the word |
+| `sets` | `mink.model.section.Flags` | the neutral flags it sets of a section's, which start allocated |
+| `clears` | `mink.model.section.Flags` | the neutral flags it clears |
+| `carried` | `bool` | whether the section carries the flags it sets whatever its kind, where any other attribute's flags classify the section with its type word and are its kind's |
+| `bits` | `u64` | the format's own bits it states, which the neutral section has no flag for and the object holds as a fact, 0 for none |
 
 ### Attributes
 
@@ -202,10 +217,12 @@ allocated, and which classify it with its type word
 pub rec Attributes {
     at:  *Attribute;
     len: u32;
+    key: u32;
 }
 ```
 
-attributes as a pointer to rows and a count
+attributes as a pointer to rows and a count, and the kind of fact that holds a section's bits of their own, whose value
+is the section's index in the high word and the bits in the low
 
 ### Words
 
@@ -442,6 +459,46 @@ how the objects of a format state that an older command holds the version of the
 | `kind` | `Unstated` | the kind of fact that states it |
 | `command` | `u64` | the fact's value, the number of the older command |
 
+### Marking
+
+```mach
+pub rec Marking {
+    directive:  str;
+    arch:       *mink.catalog.arch.Arch;
+    bits:       u64;
+    binding:    *mink.model.symbol.Binding;
+    definition: bool;
+}
+```
+
+a directive that marks a symbol by bits of the format's own, which the neutral symbol has no field for
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `directive` | `str` | the directive, whose one operand is the symbol |
+| `arch` | `*mink.catalog.arch.Arch` | the architecture whose objects hold it, nil for every one of the format |
+| `bits` | `u64` | the bits that state it |
+| `binding` | `*mink.model.symbol.Binding` | what a global symbol marked so binds as, nil for one that binds as declared |
+| `definition` | `bool` | whether it states something of a definition other objects see and of no other symbol |
+
+### Markings
+
+```mach
+pub rec Markings {
+    at:    *Marking;
+    len:   u32;
+    key:   u32;
+    shift: u64;
+}
+```
+
+markings as a pointer to rows and a count, and the fact a format's neutral object holds a symbol's bits by
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `key` | `u32` | the kind of fact |
+| `shift` | `u64` | how many low bits of its value hold the bits, the symbol's index above them |
+
 ### Dialect
 
 ```mach
@@ -464,6 +521,7 @@ pub rec Dialect {
     copies:    Copies;
     sectioned: opt[u32];
     versioned: *Versioned;
+    markings:  Markings;
     unstated:  Unstateds;
 }
 ```
@@ -490,6 +548,7 @@ the assembly dialect of a format, for one architecture or every one
 | `copies` | `Copies` | where its objects hold the copies of a merged definition |
 | `sectioned` | `opt[u32]` | the key of the fact by which the format's reader states that a relocation's record names its target's section and not the symbol there, the relocation's index its value, as mach-o's local records do. none for a format whose records always name a symbol |
 | `versioned` | `*Versioned` | how its objects state the version of the system they are built for by an older command, nil for a dialect whose text states no such version |
+| `markings` | `Markings` | the directives that mark a symbol by bits of the format's own, none for a dialect with none |
 | `unstated` | `Unstateds` | the kinds of fact its text states nothing of, none for a dialect that does not name them |
 
 ## Functions
@@ -525,6 +584,30 @@ pub fun states_version(v: mink.catalog.os.Version) bool
 ```
 
 whether a directive can state the version `v`, as clang takes none whose major number is zero
+
+### marking_of
+
+```mach
+pub fun marking_of(d: *Dialect, a: *mink.catalog.arch.Arch, name: str) *Marking
+```
+
+the marking of the dialect `d` a directive `name` states on architecture `a`, nil for none
+
+### marked_by
+
+```mach
+pub fun marked_by(d: *Dialect, a: *mink.catalog.arch.Arch, bits: u64) *Marking
+```
+
+the first marking of the dialect `d` for `a` among the bits `bits`, nil when they hold none
+
+### attribute_bits
+
+```mach
+pub fun attribute_bits(s: *Sections) u64
+```
+
+the bits every attribute word of the sections `s` states together
 
 ### of
 
