@@ -17,7 +17,7 @@ Uses types from [`masc.core.set`](../core/set.md), [`masc.format.dialect`](../fo
 | [`raised`](#raised) | whether section `i` is one the object's format holds its traits in with no bytes of its own, as elf's build attributes once read into the object's traits: what it held is the traits', which `unwritten` reports and the assembler raises a section of its name into, so the text never states it |
 | [`unstated`](#unstated) | section `i` of the traits left out of the text, refused when a label or a relocation is in it |
 | [`significance`](#significance) | the `.addrsig` of each symbol whose address the object states significant (mink.format.significance), one of none where it states that no symbol's is, nothing where it states no significance |
-| [`release_line`](#release_line) | the system and versions the object is built for, where the dialect states them and the object states its system's |
+| [`release_line`](#release_line) | the line that states the system and versions the object is built for, none where the text cannot (`release_of`) |
 | [`declare`](#declare) | the declarations of symbol `i`: its source file, binding, visibility, type, size, and a value it is given |
 | [`unwritten_facts`](#unwritten_facts) | what object `o` holds that its text in the dialect `d` does not state, appended to `out` a row for each kind it holds: the kinds of fact in the dialect's order, one for all of no kind it names, what the neutral object holds in fields of its own, and its mapping symbols where the pair in `formats` does not expect them, so the assembler does not write them again |
 | [`unwritten`](#unwritten) | the traits of object `o` that its text in set `s` does not state, which the caller gives the assembler again, as the abi row and the trait rows `build.traits` and `build.state` take |
@@ -80,7 +80,7 @@ no label, a section's or a nameless one, is refused
 pub fun release_line(d: *Disasm)
 ```
 
-the system and versions the object is built for, where the dialect states them and the object states its system's
+the line that states the system and versions the object is built for, none where the text cannot (`release_of`)
 
 ### declare
 

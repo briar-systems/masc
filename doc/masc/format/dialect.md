@@ -55,6 +55,7 @@ Uses types from [`masc.core.stream`](../core/stream.md).
 | :--- | :--- |
 | [`macho_mapped`](#macho_mapped) | the neutral flags a mach-o section of the segment `name` names holds before its attributes: allocated, and writable in a segment its layout maps writable, the writability mink's reader takes from the segment |
 | [`unit_operand`](#unit_operand) | the alignment operand that states a boundary of `align` bytes, a power of two, in unit `u` |
+| [`states_version`](#states_version) | whether a directive can state the version `v`, as clang takes none whose major number is zero |
 | [`of`](#of) | the dialect of `f` for `a`, none for a format and architecture whose dialect masc does not state |
 
 ---
@@ -516,6 +517,14 @@ the alignment operand that states a boundary of `align` bytes, a power of two, i
 | `u` | what the operand counts |
 | `align` | the boundary in bytes |
 | **returns** | the operand's value |
+
+### states_version
+
+```mach
+pub fun states_version(v: mink.catalog.os.Version) bool
+```
+
+whether a directive can state the version `v`, as clang takes none whose major number is zero
 
 ### of
 

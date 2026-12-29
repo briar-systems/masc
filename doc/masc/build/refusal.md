@@ -130,6 +130,7 @@ Uses types from [`masc.core.field`](../core/field.md), [`masc.core.state`](../co
 | `NO_RETAIN` | `str` | `"symbol kept unreferenced in a format that keeps only sections so"` |  |
 | `PRIVATE_RETAIN` | `str` | `"private label kept unreferenced, which is no symbol of the object"` |  |
 | `NO_RELEASE` | `str` | `"system version in a format that states none"` |  |
+| `VERSION_ZERO` | `str` | `"version whose major number is zero, which no directive states"` |  |
 | `REORDERED` | `str` | `"section given a link order twice"` |  |
 | `ORDER` | `str` | `"section ordered after itself or after one the object holds no section for"` |  |
 | `RELOCATED_PAST` | `str` | `"relocation stated past its section's end, or at a label of another section"` |  |

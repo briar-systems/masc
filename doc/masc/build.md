@@ -283,7 +283,7 @@ pub fun release(b: *Builder, r: Release) err[Refusal]
 ```
 
 the object stated built for the system and versions of `r`, over any stated before, as clang takes the last. refused in
-a format that states none (`dialect.Dialect.versioned`)
+a format that states none (`dialect.Dialect.versioned`), and for a version no directive states (`dialect.states_version`)
 
 ### released
 
