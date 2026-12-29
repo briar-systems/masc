@@ -17,6 +17,7 @@ The directory's root module is [`masc.disasm`](../disasm.md).
 | [`defaults`](defaults.md) | the settings an object holds by default, and the facts of it that no text of its sections states |
 | [`fixups`](fixups.md) |  |
 | [`frames`](frames.md) |  |
+| [`hints`](hints.md) | the linker hints of an object, stated as a directive each that names labels before the instructions |
 | [`index`](index.md) |  |
 | [`locations`](locations.md) |  |
 | [`model`](model.md) | the state of one disassembly and the records its parts pass between them |

@@ -52,6 +52,7 @@ Uses types from [`masc.build.stats`](stats.md), [`masc.core.field`](../core/fiel
 | [`Spelled`](#spelled) | `rec` | a trait the source stated by the object format's attribute tag, as it spelled it |
 | [`Ct`](#ct) | `rec` | a range of statements of one section marked as built to run in constant time |
 | [`Region`](#region) | `rec` | a range of statements of one section that hold data among its code |
+| [`Hint`](#hint) | `rec` | a few instructions a link may shorten together |
 | [`Pointed`](#pointed) | `rec` | a frame's pointer at label `label`, the routine's or table's address, or with `indirect` a slot of the object that holds it |
 | [`Framed`](#framed) | `rec` | the frame of one function, stated by `cfi_start`, its rules and `cfi_end` |
 | [`Cfa`](#cfa) | `rec` | the canonical frame address an open frame's rules leave, as a register plus an offset that may scale, in dwarf numbers |
@@ -148,7 +149,6 @@ pub rec Spec {
     flags:       mink.model.section.Flags;
     disposition: *mink.model.section.Disposition;
     entsize:     u64;
-    attributes:  u64;
     apart:       bool;
     priority:    opt[u32];
 }
@@ -163,7 +163,6 @@ what a new section is
 | `flags` | `mink.model.section.Flags` | the flags it carries, its kind's or more |
 | `disposition` | `*mink.model.section.Disposition` | how garbage collection treats it |
 | `entsize` | `u64` | the size of each entry of a section of entries, as strings to merge, 0 for none |
-| `attributes` | `u64` | the bits of the format's own its attributes state past its flags (`dialect.Attribute`), 0 for none |
 | `apart` | `bool` | whether a section is kept apart from the others of its name or key, never found by it and re-entered by the handle `make` returns alone |
 | `priority` | `opt[u32]` | where a table of functions the loader runs orders among the tables of its kind, a lower one first, none for one of no priority and for every other section |
 
@@ -491,7 +490,6 @@ pub rec Area {
     flags:       mink.model.section.Flags;
     disposition: *mink.model.section.Disposition;
     entsize:     u64;
-    attributes:  u64;
     align:       u64;
     bits:        bool;
     code:        bool;
@@ -520,7 +518,6 @@ a section's state
 | `flags` | `mink.model.section.Flags` | the flags it carries |
 | `disposition` | `*mink.model.section.Disposition` | how garbage collection treats it |
 | `entsize` | `u64` | the size of each of its entries, 0 for none |
-| `attributes` | `u64` | the bits of the format's own its attributes state (`dialect.Attribute`), 0 for none |
 | `align` | `u64` | the largest alignment asked of it, 1 for none |
 | `bits` | `bool` | whether it holds bytes, from its kind's roles |
 | `code` | `bool` | whether it holds code, from its flags |
@@ -880,6 +877,7 @@ pub rec Builder {
     writers:   std.collections.vector.Vector[Writer];
     cts:       std.collections.vector.Vector[Ct];
     regions:   std.collections.vector.Vector[Region];
+    hints:     std.collections.vector.Vector[Hint];
     frames:    std.collections.vector.Vector[Framed];
     rules:     std.collections.vector.Vector[Ruled];
     kept:      std.collections.vector.Vector[Cfa];
@@ -961,6 +959,7 @@ reads a builder through their calls, as `masc.build.set_of` or `masc.build.label
 | `writers` | `std.collections.vector.Vector[Writer]` | what states records on the finished object, in the order they were added |
 | `cts` | `std.collections.vector.Vector[Ct]` | the ranges marked as built to run in constant time, the last open while `ct_end` is awaited |
 | `regions` | `std.collections.vector.Vector[Region]` | the data regions, the last open while its end is awaited (`masc.build.region`) |
+| `hints` | `std.collections.vector.Vector[Hint]` | the linker hints, in the order stated (`masc.build.hint`) |
 | `frames` | `std.collections.vector.Vector[Framed]` | the frames of the functions stated, the last open while `cfi_end` is awaited |
 | `rules` | `std.collections.vector.Vector[Ruled]` | the rules of every frame, each at the statement it precedes |
 | `kept` | `std.collections.vector.Vector[Cfa]` | the canonical frame addresses the open frame remembered, the last remembered last |
@@ -1113,6 +1112,22 @@ a range of statements of one section that hold data among its code
 | :--- | :--- | :--- |
 | `range` | `Ct` | the statements |
 | `kind` | `*masc.format.dialect.Region` | the kind of data |
+
+### Hint
+
+```mach
+pub rec Hint {
+    kind:   *masc.format.dialect.Hint;
+    labels: [dialect.HINT_MOST]Label;
+}
+```
+
+a few instructions a link may shorten together
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `kind` | `*masc.format.dialect.Hint` | what they form |
+| `labels` | `[dialect.HINT_MOST]Label` | the label before each, `kind.places` of them |
 
 ### Pointed
 
@@ -1464,7 +1479,6 @@ pub rec Opened {
     flags:       mink.model.section.Flags;
     disposition: *mink.model.section.Disposition;
     entsize:     u64;
-    attributes:  u64;
 }
 ```
 
@@ -1477,7 +1491,6 @@ what a section was opened as, its name aside the rest of its spec
 | `flags` | `mink.model.section.Flags` | the flags it carries |
 | `disposition` | `*mink.model.section.Disposition` | how garbage collection treats it |
 | `entsize` | `u64` | the size of each of its entries, 0 for none |
-| `attributes` | `u64` | the bits of the format's own its attributes state, 0 for none |
 
 ### StatedFact
 

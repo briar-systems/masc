@@ -51,6 +51,7 @@ The directory's root module is [`masc.build`](../build.md).
 | [`emit`](emit.md) | the statements a section takes: instructions in their shortest admitted form, data, fills, alignment and values |
 | [`encode`](encode.md) | the encoding of a settled layout: every fragment's bytes, the relocations it needs and the differences it measures |
 | [`frame`](frame.md) | frames and constant-time ranges: the rules a function's frame follows and the ranges mink keeps, stated at statements |
+| [`hint`](hint.md) | linker hints: the instructions a compiler built to be shortened together once a link knows their targets |
 | [`label`](label.md) | labels: naming, stemming, defining, exposing and equating them, and the relocations a source states by hand |
 | [`layout`](layout.md) | the layout: placing every fragment, folding fixups and growing forms by relaxation until the sections settle |
 | [`object`](object.md) | mink's neutral object made from a settled builder: its sections, symbols, relocations, groups, frames and ranges |

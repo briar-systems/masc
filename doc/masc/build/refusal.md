@@ -103,6 +103,9 @@ Uses types from [`masc.core.field`](../core/field.md), [`masc.core.state`](../co
 | `ABI_LATE` | `str` | `"abi row named twice, or after the source stated a trait"` |  |
 | `CT_OPEN` | `str` | `"constant-time range begun inside another, or ended where none is begun"` |  |
 | `CT_SPLIT` | `str` | `"constant-time range that ends in another section than it begins, or is never ended"` |  |
+| `NO_HINT` | `str` | `"linker hint in a format or on an architecture whose objects state none"` |  |
+| `HINT_PLACES` | `str` | `"linker hint of more or fewer instructions than its kind names"` |  |
+| `HINT_PLACE` | `str` | `"linker hint naming a label no section of the object holds"` |  |
 | `NO_REGION` | `str` | `"data region in a format whose objects state none"` |  |
 | `REGION_OPEN` | `str` | `"data region begun inside another, or ended where none is begun"` |  |
 | `REGION_SPLIT` | `str` | `"data region that ends in another section than it begins, or is never ended"` |  |
@@ -134,7 +137,6 @@ Uses types from [`masc.core.field`](../core/field.md), [`masc.core.state`](../co
 | `NO_RETAIN` | `str` | `"symbol kept unreferenced in a format that keeps only sections so"` |  |
 | `NO_MARK` | `str` | `"symbol marked in a way the format has no bits for"` |  |
 | `MARK_DEFINITION` | `str` | `"mark of a definition other objects see on a symbol that is none"` |  |
-| `NO_ATTRIBUTES` | `str` | `"section attribute the format has no bits for"` |  |
 | `PRIVATE_RETAIN` | `str` | `"private label kept unreferenced, which is no symbol of the object"` |  |
 | `NO_RELEASE` | `str` | `"system version in a format that states none"` |  |
 | `VERSION_ZERO` | `str` | `"version whose major number is zero, which no directive states"` |  |

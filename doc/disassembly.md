@@ -138,13 +138,12 @@ What an ELF or Mach-O object records past its text is noted the same way. On ELF
 that is the header fields a plain header does not hold, as the OS ABI of an
 object with an indirect function, a GNU property or build attribute no trait
 holds, a section's type and flags its kind does not give, and the `st_other`
-bits past the visibility, as the variant calling convention of an AArch64
-function. On Mach-O it is the header flags, a section's reserved words and its
-attributes past those `.section` reads, a symbol's `n_desc` bits, the linker
-optimization hints and the data in code entries:
+bits past the visibility and the variant calling convention. On Mach-O it is the
+header flags, a section's reserved words and its attributes past those
+`.section` reads, a symbol's `n_desc` bits and the build tools:
 
 ```
-note[disasm.unwritten] the text does not state 1 linker optimization hint table (a.o)
+note[disasm.unwritten] the text does not state 1 build tool record (a.o)
 ```
 
 `-q` drops these notes. What the text cannot state at all is refused with
@@ -167,7 +166,9 @@ constant-time ranges its mink note carries print as `.ct_begin` and `.ct_end`
 lines. The data in code entries of a Mach-O object print as `.data_region` and
 `.end_data_region` lines, and what they hold prints as data. One that overlaps
 another, holds no bytes or is of a kind `.data_region` has no word for is left
-to the note.
+to the note. Its linker optimization hints print as `.loh` lines after the
+sections, but for one of a kind `.loh` has no word for or that names a place
+outside a section's bytes, which the note counts.
 
 A warning an ELF object hands the link prints as the `.gnu.warning` section
 that states it, after the other sections.
