@@ -90,6 +90,7 @@ Uses types from [`masc.asm.source`](source.md), [`masc.build.refusal`](../build/
 | [`kind_declared`](#kind_declared) | the type declared of label `l`, none when no directive declared one |
 | [`binding_of`](#binding_of) | the binding declared of label `l`, none when no directive declared one |
 | [`equate`](#equate) | label `l` equated to `e`, its `.` bound to the cursor: `.set` when `fixed` is false, which may redefine it, and `.equ` when true, which may not, and neither may redefine a label placed |
+| [`enter_past`](#enter_past) | label `l` stated an alternate entry (`build.label.enter`), refused once a value is given to it, as clang refuses it |
 | [`enter`](#enter) | the section named `name`, opened as `spec` when it is new and refused when `stated` and it was opened otherwise, made current with the section before it the previous |
 | [`enter_kept`](#enter_kept) | the section `enter` enters under keys `k`: the section of that name, number, comdat group and owner, and under a selection its own symbol leads or none, never one that differs in any of them, refused when its group or its own selection is of another rule |
 | [`linked`](#linked) | the section a link-order section names by `name` to be ordered after: the section of the label of that name placed so far, else the first section of that name not kept apart, a symbol read before a section's name |
@@ -836,6 +837,14 @@ pub fun equate(m: *Assembler, l: masc.build.state.Label, e: masc.syntax.expr.Exp
 
 label `l` equated to `e`, its `.` bound to the cursor: `.set` when `fixed` is false, which may redefine it, and `.equ`
 when true, which may not, and neither may redefine a label placed
+
+### enter_past
+
+```mach
+pub fun enter_past(m: *Assembler, l: masc.build.state.Label) err[masc.build.refusal.Refusal]
+```
+
+label `l` stated an alternate entry (`build.label.enter`), refused once a value is given to it, as clang refuses it
 
 ### enter
 

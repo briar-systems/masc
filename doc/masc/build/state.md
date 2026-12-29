@@ -622,6 +622,8 @@ pub rec Mark {
     thread:    bool;
     copy:      opt[u32];
     address:   bool;
+    entry:     bool;
+    retained:  bool;
 }
 ```
 
@@ -644,6 +646,8 @@ a label's state
 | `thread` | `bool` | whether a thread-local relocation names it, once finished |
 | `copy` | `opt[u32]` | the copy, an index among the builder's, whose atom it starts, where the dialect holds copies as atoms |
 | `address` | `bool` | whether its address is significant (`build.addressed`), which its symbol carries whenever it is made |
+| `entry` | `bool` | whether it is stated an alternate entry (`label.enter`), so it starts no atom |
+| `retained` | `bool` | whether a link keeps it unreferenced (`label.retain`) |
 
 ### Copied
 
@@ -942,7 +946,7 @@ reads a builder through their calls, as `masc.build.set_of` or `masc.build.label
 | `finished` | `bool` | whether the object was finished, so the statement record and the layout are final |
 | `given` | `bool` | whether `take` handed the object over, after which the builder holds an empty one and reads no name |
 | `placings` | `u32` | how many times a label has been placed, the order the next is placed in |
-| `atoms` | `std.collections.vector.Vector[Atom]` | the exposed placed labels by section, fragment and the order placed, where the format's files are cut at their symbols (`contract.Cut.symbols`), made by each layout |
+| `atoms` | `std.collections.vector.Vector[Atom]` | the exposed placed labels that are no alternate entry by section, fragment and the order placed, where the format's files are cut at their symbols (`contract.Cut.symbols`), made by each layout |
 | `copies` | `std.collections.vector.Vector[Copied]` | the copies of merged definitions the object holds, one per copy signature, in the order first opened |
 | `signified` | `bool` | whether a source states which symbols' addresses are significant (`build.signify`), so the finished object states its significance |
 | `dialect` | `*masc.format.dialect.Dialect` | the assembly dialect of the object's format and architecture, which spells the labels the builder names, nil for a format masc states no dialect of |

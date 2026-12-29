@@ -51,8 +51,9 @@ Uses types from [`masc.core.field`](../core/field.md), [`masc.core.fixup`](../co
 | [`spread`](#spread) | difference `g` measured in the current pass, refused naming its label at a cycle of equates |
 | [`leb_size`](#leb_size) | the bytes a leb128 of `value` takes at its shortest, signed when `how` is SLEB |
 | [`lengthen`](#lengthen) | leb128 fragment `f` of difference `g` grown to the length of the value the current pass measures, whether the linker may resize code between its labels or not |
-| [`atom_of`](#atom_of) | the symbol a relocation names placed label `m` by where the format's files are cut at their symbols (`contract.Cut.symbols`): the latest placed exposed label at or before it in its section, none where the format cuts no section, for a relocation a debugging section holds (`debug`), which names the label's section, or with no such label |
-| [`index_atoms`](#index_atoms) | the index of atoms made of the labels as placed, where the format's files are cut at their symbols, false when it could not grow |
+| [`atom_of`](#atom_of) | the symbol a relocation names placed label `m` by where the format's files are cut at their symbols (`contract.Cut.symbols`): the latest placed exposed label at or before it in its section that is no alternate entry, none where the format cuts no section, for a relocation a debugging section holds (`debug`), which names the label's section, or with no such label |
+| [`within_atom`](#within_atom) | whether no atom starts at the place of label `m`: the exposed label at or before it lies before it, or, in the places before every one, it lies past the section's start |
+| [`index_atoms`](#index_atoms) | the index of atoms made of the labels as placed but the alternate entries, which start none and lie in the atom before them, where the format's files are cut at their symbols, false when it could not grow |
 | [`apart`](#apart) | whether labels `p` and `q`, placed in one section, lie in two atoms where the format's files are cut at their symbols, so their difference is the linker's |
 
 ---
@@ -207,9 +208,18 @@ pub fun atom_of(b: *Builder, m: *Mark, debug: bool) opt[Based]
 ```
 
 the symbol a relocation names placed label `m` by where the format's files are cut at their symbols
-(`contract.Cut.symbols`): the latest placed exposed label at or before it in its section, none where the format cuts
-no section, for a relocation a debugging section holds (`debug`), which names the label's section, or with no such
+(`contract.Cut.symbols`): the latest placed exposed label at or before it in its section that is no alternate entry,
+none where the format cuts no section, for a relocation a debugging section holds (`debug`), which names the label's section, or with no such
 label
+
+### within_atom
+
+```mach
+pub fun within_atom(b: *Builder, m: *Mark) bool
+```
+
+whether no atom starts at the place of label `m`: the exposed label at or before it lies before it, or, in the places
+before every one, it lies past the section's start
 
 ### index_atoms
 
@@ -217,7 +227,8 @@ label
 pub fun index_atoms(b: *Builder) bool
 ```
 
-the index of atoms made of the labels as placed, where the format's files are cut at their symbols, false when it
+the index of atoms made of the labels as placed but the alternate entries, which start none and lie in the atom before
+them, where the format's files are cut at their symbols, false when it
 could not grow
 
 ### apart

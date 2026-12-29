@@ -30,6 +30,10 @@ Uses types from [`masc.core.operand`](../core/operand.md), [`masc.format.dialect
 | [`private_label`](#private_label) | whether `l` is spelled in the object in the private spelling of the builder's dialect, as elf's `.L`, which no assembler makes a local symbol of, so it is a symbol only with a binding other objects see |
 | [`expose`](#expose) | make `l` a symbol of the object, or restate how it is one |
 | [`describe`](#describe) | label `l`, which is no symbol of its own, stated to name a `kind` of size `size`, as `.type` and `.size` state of a label in the private spelling |
+| [`enter`](#enter) | `l`, not yet placed or given a value, stated an alternate entry: its symbol starts no atom where the format's files are cut at their symbols and names a further entry into the one it lies in, as mach-o's `.alt_entry` |
+| [`entered`](#entered) | whether `l` is stated an alternate entry (`enter`), false for a label of another builder |
+| [`retain`](#retain) | `l` stated a symbol a link keeps though nothing reaches it, and all of its atom with it, as mach-o's `.no_dead_strip` |
+| [`retained`](#retained) | whether `l` is stated a symbol a link keeps unreferenced (`retain`), false for a label of another builder |
 | [`define`](#define) | place `l` at the cursor of the current section |
 | [`placed_here`](#placed_here) | the label placed last when it is at the cursor of the current section, nothing written after it, as a function's label is where `.cfi_startproc` begins its frame |
 | [`copy_started`](#copy_started) | the copy signature of the copy `l` starts an atom of, where the dialect holds copies as atoms (`section.copy`), none for a label that starts none |
@@ -244,6 +248,40 @@ for one a relocation names into a merged section, carries both
 | `kind` | what it names, NOTYPE for none stated |
 | `size` | its size, none for none stated |
 | **returns** | the refusal of a finished builder or of a label it may not restate |
+
+### enter
+
+```mach
+pub fun enter(b: *Builder, l: Label) err[Refusal]
+```
+
+`l`, not yet placed or given a value, stated an alternate entry: its symbol starts no atom where the format's files are
+cut at their symbols and names a further entry into the one it lies in, as mach-o's `.alt_entry`. a label in the
+private spelling is no symbol and starts none already, so it states nothing more of it
+
+### entered
+
+```mach
+pub fun entered(b: *Builder, l: Label) bool
+```
+
+whether `l` is stated an alternate entry (`enter`), false for a label of another builder
+
+### retain
+
+```mach
+pub fun retain(b: *Builder, l: Label) err[Refusal]
+```
+
+`l` stated a symbol a link keeps though nothing reaches it, and all of its atom with it, as mach-o's `.no_dead_strip`
+
+### retained
+
+```mach
+pub fun retained(b: *Builder, l: Label) bool
+```
+
+whether `l` is stated a symbol a link keeps unreferenced (`retain`), false for a label of another builder
 
 ### define
 

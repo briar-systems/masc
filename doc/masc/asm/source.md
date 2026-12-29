@@ -52,6 +52,7 @@ Uses types from [`masc.core.diagnostic`](../core/diagnostic.md), [`masc.core.sou
 | `LABEL` | `Kind` | `0` |  |
 | `DIRECTIVE` | `Kind` | `1` |  |
 | `INSTRUCTION` | `Kind` | `2` |  |
+| `ASSIGNMENT` | `Kind` | `3` |  |
 
 ## Types
 
@@ -86,6 +87,7 @@ what a statement is
 | `LABEL` |  | a label, its head the name before the colon, its quotes with it when it is quoted |
 | `DIRECTIVE` |  | a directive, its head the name with its dot |
 | `INSTRUCTION` |  | an instruction, its head the mnemonic, or empty where the statement starts with what no head spells, which the set's syntax reads around its instruction, as spir-v's `%r =` |
+| `ASSIGNMENT` |  | a name given a value, as `b = a + 4`, its head the name, its quotes with it when it is quoted |
 
 ### Statement
 
@@ -106,7 +108,7 @@ one statement
 | `kind` | `Kind` | what it is |
 | `text` | `*u8` | the text its tokens are in |
 | `head` | `Token` | the label's name, the directive's name or the mnemonic, with the form markers in braces that lead it |
-| `body` | `Token` | the operands after the head, white space around them left out, empty for a label |
+| `body` | `Token` | the operands after the head, or the value after an assignment's `=`, white space around them left out, empty for a label |
 | `site` | `masc.core.diagnostic.Position` | where the file being assembled states it, its head for source text and the invocation for an expansion |
 
 ### Feed

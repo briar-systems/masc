@@ -114,6 +114,7 @@ directive binds it otherwise:
 | `.size name, expr`             | the size (ELF)                                  |
 | `.def name`, `.scl n`, `.type n`, `.endef` | a COFF symbol's class and type      |
 | `.set name, expr`, `.equ name, expr` | equate a name to a value or symbol        |
+| `name = expr`                  | the same as `.set`                              |
 | `.comm name, size, align`      | common storage                                  |
 | `.lcomm name, size, align`     | local storage in the zeroed section `.bss` enters |
 | `.weak_anti_dep name`          | a weak external searched as an anti-dependency (COFF), its fallback the name's `.set` |
@@ -230,6 +231,31 @@ returns to the section before the current one.
 
 `.subsections_via_symbols` states Mach-O's flag of the same name for the
 whole file.
+
+`.alt_entry name` states a Mach-O symbol that names a further entry into the
+code or data before it. A linker cuts such a file at its symbols and drops,
+moves and folds each piece alone. An alternate entry starts no piece, so it
+stays with the one it lies in. The directive comes before the label or the
+assignment that defines the name:
+
+```
+_a:
+    mov w0, #1
+    .alt_entry _b
+_b:
+    add w0, w0, #41
+    ret
+    .alt_entry _c
+_c = _a + 4
+```
+
+A symbol assigned an offset from another, as `_c` is, or a place inside a piece
+is an alternate entry without the directive too. A private label may be named
+and is one already.
+
+`.no_dead_strip name, ...` states Mach-O symbols a linker keeps when nothing
+reaches them, with the piece each lies in. A name the object does not define is
+an undefined symbol of it.
 
 `.copy name, identity` continues the current section as the copy of the
 merged definition `name` of that 64-bit identity, which a link keeps one of

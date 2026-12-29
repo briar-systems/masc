@@ -14,7 +14,7 @@ Uses types from [`masc.core.field`](../core/field.md), [`masc.core.inst`](../cor
 | [`note`](#note) | the handle `h` noted as one the statement names |
 | [`own_place`](#own_place) | the place relocation `r` names in section `section`, none when it names a place of another section or, unless `preempted`, a symbol other objects may preempt |
 | [`unfolded`](#unfolded) | refused when the reassembly would resolve relocation `r` at `site`, which the object keeps: the builder folds its kind held as value `v` of operand `desc`, nil for a datum, it names a place of its own section other objects cannot preempt, in the statement's own atom where the format cuts its files at their symbols, and no instruction the linker may resize lies between that place and the statement at `at`, as the builder measures it |
-| [`apart`](#apart) | whether places `from` and `to` of section `section` lie in two atoms where the object's format cuts its files at their symbols, so the builder leaves the distance between them to the linker (`masc.build.layout.same_item`): an atom starts at each named symbol the object places, and the places before every one are an atom of their own |
+| [`apart`](#apart) | whether places `from` and `to` of section `section` lie in two atoms where the object's format cuts its files at their symbols, so the builder leaves the distance between them to the linker (`masc.build.layout.same_item`): an atom starts at each named symbol the object places but an alternate entry, and the places before every one are an atom of their own |
 | [`pair_unfolded`](#pair_unfolded) | refused when the reassembly would resolve the difference relocations `add` and `sub` at `site`, which the object keeps: both name places of one section, in one atom where the format cuts its files at their symbols, and no instruction the linker may resize lies between them, as the builder folds `a - b`, but for a symbol other objects may preempt less the datum's own place |
 | [`take`](#take) | each relocation of the decoded step `st` among `first` to `end` given to the operand whose field it patches, those the statement may leave to `.reloc` left |
 | [`matches`](#matches) | whether the expansion `ex` encoded at `at` of section `section` as the builder writes it is the bytes of `data` up to `stop` and makes exactly the relocations among `first` to `end` |
@@ -72,7 +72,7 @@ pub fun apart(d: *Disasm, section: u32, from: u64, to: u64) bool
 
 whether places `from` and `to` of section `section` lie in two atoms where the object's format cuts its files at their
 symbols, so the builder leaves the distance between them to the linker (`masc.build.layout.same_item`): an atom
-starts at each named symbol the object places, and the places before every one are an atom of their own
+starts at each named symbol the object places but an alternate entry, and the places before every one are an atom of their own
 
 ### pair_unfolded
 
