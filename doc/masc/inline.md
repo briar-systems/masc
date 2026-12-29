@@ -106,6 +106,7 @@ Uses types from [`masc.build.refusal`](build/refusal.md), [`masc.build.state`](b
 | `NAMED_LABEL` | `str` | `"the label is defined by name, and a block defines numbered labels only"` |  |
 | `UNDEFINED` | `str` | `"the block does not define this numbered label there"` |  |
 | `DIRECTIVE` | `str` | `"a block does not read this directive"` |  |
+| `ASSIGNMENT` | `str` | `"a block gives no name a value, state the value where it is used"` |  |
 | `WIDTH` | `str` | `"the directive's width does not hold this value"` |  |
 | `UNIT` | `str` | `"the directive's bytes are not a whole number of the set's instruction unit, so every instruction after it is misaligned"` |  |
 | `DECLARATION` | `str` | `"the declaration of what the directive writes is malformed"` |  |

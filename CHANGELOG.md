@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.11] - 2026-12-29
+
+### Fixed
+
+- `name = value` in an inline block is refused with the rule, as `.set` is there. 0.10.10 read it and gave the name no value, so an instruction that used it referred to a symbol outside the block (#849).
+
 ## [0.10.10] - 2026-12-29
 
 ### Added
