@@ -69,6 +69,8 @@ Uses types from [`masc.build.stats`](build/stats.md), [`masc.core.mode`](core/mo
 | [`measure`](#measure) | records the layout and encode times of this builder's work in `s`, which the caller keeps, zeroed, until the builder is released |
 | [`size_of`](#size_of) | the length of section `s` in the last layout |
 | [`finish`](#finish) | the builder laid out to a fixed point and encoded into its object, lent to the caller until `take` or `dnit` |
+| [`release`](#release) | the object stated built for the system and versions of `r`, over any stated before, as clang takes the last |
+| [`released`](#released) | the system and versions the object is stated built for, none where a source states none |
 | [`signify`](#signify) | the object states which of its symbols' addresses are significant (mink.format.significance), none until `addressed` names one, so a link folding identical code keeps apart what code compares the addresses of |
 | [`addressed`](#addressed) | the address of label `l` stated significant, the object stating significance |
 | [`signifies`](#signifies) | whether the source stated which addresses are significant |
@@ -273,6 +275,23 @@ once the object is built every writer states its records on it, in the order add
 refused one gives back every record of the object and every name the finish interned, and leaves the builder as it
 was, to be emitted into and finished again, when the layout is made anew and every writer states its records again.
 a constant-time range or frame left open is refused before anything changes
+
+### release
+
+```mach
+pub fun release(b: *Builder, r: Release) err[Refusal]
+```
+
+the object stated built for the system and versions of `r`, over any stated before, as clang takes the last. refused in
+a format that states none (`dialect.Dialect.versioned`)
+
+### released
+
+```mach
+pub fun released(b: *Builder) opt[Release]
+```
+
+the system and versions the object is stated built for, none where a source states none
 
 ### signify
 

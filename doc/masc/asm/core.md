@@ -107,6 +107,13 @@ Uses types from [`masc.asm.model`](model.md), [`masc.build.refusal`](../build/re
 | `CT_BEGIN` | `str` | `".ct_begin"` | the directives that begin and end a range of code built to run in constant time |
 | `CT_END` | `str` | `".ct_end"` |  |
 | `ADDRSIG` | `str` | `".addrsig"` | the directive that states the significant addresses |
+| `BUILD_VERSION` | `str` | `".build_version"` | the directives that state the system and versions an object is built for, and the word before the SDK's |
+| `VERSION_MIN` | `str` | `".macosx_version_min"` |  |
+| `SDK_WORD` | `str` | `"sdk_version"` |  |
+| `UNKNOWN_PLATFORM` | `str` | `"no system masc builds for has this platform name"` |  |
+| `VERSION_PARTS` | `str` | `"a version is its major number, a comma and its minor, and a comma and its update where it has one"` |  |
+| `VERSION_RANGE` | `str` | `"the major number of a version is 1 to 65535 and the others are 0 to 255"` |  |
+| `SDK_EXPECTED` | `str` | `"only sdk_version and a version may follow"` |  |
 | `ALT_ENTRY` | `str` | `".alt_entry"` | the directives that state a further entry into an atom and a symbol a link keeps unreferenced |
 | `NO_DEAD_STRIP` | `str` | `".no_dead_strip"` |  |
 | `SYMBOL_INDEX` | `str` | `".symidx"` | the directive that names the symbol, and then the thunk, of the bridge being stated in the section the dialect states bridges in, a symbol table index only the object writer knows, as llvm-mc spells it (MCStreamer::emitCOFFSymbolIndex) |

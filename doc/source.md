@@ -257,6 +257,17 @@ and is one already.
 reaches them, with the piece each lies in. A name the object does not define is
 an undefined symbol of it.
 
+`.build_version macos, major, minor[, update]` states the oldest macOS a Mach-O
+object runs on, and `sdk_version major, minor[, update]` after it on the same
+line the SDK it was built with. `.macosx_version_min major, minor[, update]`
+states the same by the command older linkers read. The last of either in a
+source counts. macOS is the one Apple platform masc builds for, so it refuses the
+name of another:
+
+```
+    .build_version macos, 12, 0 sdk_version 13, 1
+```
+
 `.copy name, identity` continues the current section as the copy of the
 merged definition `name` of that 64-bit identity, which a link keeps one of
 per name and identity. ELF and COFF hold it as a section of the current
