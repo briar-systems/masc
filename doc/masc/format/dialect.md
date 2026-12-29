@@ -79,6 +79,8 @@ Uses types from [`masc.core.stream`](../core/stream.md).
 | `PLATFORM_VERSION` | `Unstated` | `Unstated{...}` | what the neutral object holds in a field of its own that the text of a dialect that names those it leaves out has no line for, so their keys are none: the versions of the system and of the SDK the object was built for |
 | `SDK_VERSION` | `Unstated` | `Unstated{...}` |  |
 | `WEAK_DEF_CAN_BE_HIDDEN` | `str` | `".weak_def_can_be_hidden"` |  |
+| `VARIANT_PCS` | `str` | `".variant_pcs"` |  |
+| `VARIANT_CC` | `str` | `".variant_cc"` |  |
 | `ELF` | `Dialect` | `Dialect{...}` | elf: `.L` local symbol names |
 | `COFF_X86_64` | `Dialect` | `Dialect{...}` | coff for x86-64, aarch64 and arm64ec: `.L` private names, `.comm` aligned by a power of two as the gnu assembler's pe `.comm` is ("Using as", `.comm`), and sections stated by their leader |
 | `COFF_AARCH64` | `Dialect` | `Dialect{...}` |  |
