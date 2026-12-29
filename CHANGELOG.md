@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.10] - 2026-12-29
+
+### Added
+
+- The assembler, the listing and the disassembler state more of a Mach-O object: `.alt_entry`, `.no_dead_strip` and `.weak_def_can_be_hidden` for symbols, `no_dead_strip` and `live_support` for a section, `.build_version` and `.macosx_version_min` for the system it is built for, which was always macOS 0.0, and `.data_region` with `.end_data_region` for data among code (#849).
+- `.variant_pcs` on AArch64 and `.variant_cc` on RISC-V mark an ELF function of a variant calling convention, which a dynamic loader binds as it loads (#849).
+- `name = value` is read as `.set`, for every format (#849).
+- `masc disassemble` notes on stderr what the text of an ELF or Mach-O object does not state, as it did for COFF (#849).
+- A Mach-O object with a section in a segment of its own naming is read, as clang's `-fcoverage-mapping` writes. It was refused (briar-systems/mink#911).
+
+### Changed
+
+- masc requires mink `^0.11.11`.
+- A Mach-O symbol equated to an offset from another is an alternate entry, as clang has it. It cut the other symbol's code in two for a linker that moves or drops each symbol's code alone (#849).
+- The bytes a Mach-O object lists as data among code are disassembled as data, where a jump table was read as instructions (#849).
+
+### Fixed
+
+- `.section __TEXT,__lit,16byte_literals` was refused, though masc writes it so itself (#849).
+- A Mach-O object with a `no_dead_strip` or `live_support` section, as Objective-C, asan and profiling objects have, was refused (#849).
+
 ## [0.10.9] - 2026-12-28
 
 ### Added
