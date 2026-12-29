@@ -164,7 +164,10 @@ unreferenced and a weak definition it may hide print their `.alt_entry`,
 `.no_dead_strip` and `.weak_def_can_be_hidden`, an ELF function of a variant
 calling convention prints its `.variant_pcs` or `.variant_cc`, and the
 constant-time ranges its mink note carries print as `.ct_begin` and `.ct_end`
-lines.
+lines. The data in code entries of a Mach-O object print as `.data_region` and
+`.end_data_region` lines, and what they hold prints as data. One that overlaps
+another, holds no bytes or is of a kind `.data_region` has no word for is left
+to the note.
 
 A warning an ELF object hands the link prints as the `.gnu.warning` section
 that states it, after the other sections.

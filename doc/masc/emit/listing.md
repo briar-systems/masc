@@ -69,7 +69,8 @@ the source spelled them, and the sections the format holds traits in, as
 elf's `.note.gnu.property`, by their bytes, so the text reads back to the
 same traits. the traits the caller states, and its abi row, are the caller's
 to give the assembler again, as they were the caller's to give the builder.
-constant-time ranges are restated by `.ct_begin` and `.ct_end`.
+constant-time ranges are restated by `.ct_begin` and `.ct_end`, and data
+regions by the directives of the dialect that begin and end them.
 
 the line facts attached to the builder (`masc.emit.line`) are restated as
 the `.file` lines of their table before the sections and a `.loc` before

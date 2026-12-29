@@ -274,7 +274,7 @@ the builder laid out to a fixed point and encoded into its object, lent to the c
 once the object is built every writer states its records on it, in the order added. a finish is all or none: a
 refused one gives back every record of the object and every name the finish interned, and leaves the builder as it
 was, to be emitted into and finished again, when the layout is made anew and every writer states its records again.
-a constant-time range or frame left open is refused before anything changes
+a constant-time range, a data region or a frame left open is refused before anything changes
 
 ### release
 

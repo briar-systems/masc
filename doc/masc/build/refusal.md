@@ -103,6 +103,10 @@ Uses types from [`masc.core.field`](../core/field.md), [`masc.core.state`](../co
 | `ABI_LATE` | `str` | `"abi row named twice, or after the source stated a trait"` |  |
 | `CT_OPEN` | `str` | `"constant-time range begun inside another, or ended where none is begun"` |  |
 | `CT_SPLIT` | `str` | `"constant-time range that ends in another section than it begins, or is never ended"` |  |
+| `NO_REGION` | `str` | `"data region in a format whose objects state none"` |  |
+| `REGION_OPEN` | `str` | `"data region begun inside another, or ended where none is begun"` |  |
+| `REGION_SPLIT` | `str` | `"data region that ends in another section than it begins, or is never ended"` |  |
+| `REGION_LONG` | `str` | `"data region of more than 65535 bytes, the most its format states"` |  |
 | `FRAME_OPEN` | `str` | `"frame begun inside another, or a rule or end where none is begun"` |  |
 | `FRAME_SPLIT` | `str` | `"frame that ends in another section than it begins, or is never ended"` |  |
 | `FRAME_SYMBOL` | `str` | `"frame whose function, personality or language data is an exposed label with no symbol of the object"` |  |

@@ -31,6 +31,7 @@ Uses types from [`masc.build.state`](../build/state.md), [`masc.core.source`](..
 | [`put_symbol`](#put_symbol) | symbol name `name` appended bare or in quotes, as `masc.syntax.name` spells it |
 | [`put_section_name`](#put_section_name) | the section or group name `name` appended, bare or as a string |
 | [`word`](#word) | the statement of the one word `word` |
+| [`region`](#region) | the directive of the dialect's `regions` that begins a region of the kind `kind` |
 | [`symbol_directive`](#symbol_directive) | the directive `name` opened on the symbol `symbol`, for the caller to end |
 | [`marks`](#marks) | the directives of the dialect `d` for `a` that mark the symbol `symbol` by the bits `bits` (`dialect.Marking`) |
 | [`directive_head`](#directive_head) | directive `d` of the dialect opened as a statement, its name and its word |
@@ -185,6 +186,14 @@ pub fun word(s: *Sink, word: str)
 ```
 
 the statement of the one word `word`
+
+### region
+
+```mach
+pub fun region(s: *Sink, regions: *masc.format.dialect.Regions, kind: *masc.format.dialect.Region)
+```
+
+the directive of the dialect's `regions` that begins a region of the kind `kind`
 
 ### symbol_directive
 

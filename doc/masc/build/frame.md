@@ -22,6 +22,7 @@ Source: [`src/build/frame.mach`](../../../src/build/frame.mach)
 
 | Functions | |
 | :--- | :--- |
+| [`statement_at`](#statement_at) | the section and statement the cursor of the current section is at, refused before one is switched to or in a section the format holds its traits in |
 | [`ct_begin`](#ct_begin) | the statements from the cursor of the current section marked as built to run in constant time, up to the cursor `ct_end` is called at, which each format writes as the mink note |
 | [`ct_end`](#ct_end) | the constant-time range begun last ended at the cursor of the current section, the section it begun in |
 | [`all_closed`](#all_closed) | refused while a constant-time range or a frame is left open, which a finish asks before it changes anything, as the frames are reordered in one and the open frame is the one begun last |
@@ -46,6 +47,15 @@ Source: [`src/build/frame.mach`](../../../src/build/frame.mach)
 ---
 
 ## Functions
+
+### statement_at
+
+```mach
+pub fun statement_at(b: *Builder) res[Ct, Refusal]
+```
+
+the section and statement the cursor of the current section is at, refused before one is switched to or in a section
+the format holds its traits in
 
 ### ct_begin
 

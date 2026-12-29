@@ -55,6 +55,7 @@ The directory's root module is [`masc.build`](../build.md).
 | [`layout`](layout.md) | the layout: placing every fragment, folding fixups and growing forms by relaxation until the sections settle |
 | [`object`](object.md) | mink's neutral object made from a settled builder: its sections, symbols, relocations, groups, frames and ranges |
 | [`refusal`](refusal.md) | why the builder refused a call: the typed refusal and the wording of every defect it names |
+| [`region`](region.md) | data regions: the ranges of a section that hold data among its code, each of a kind the format names |
 | [`section`](section.md) | the builder's sections: opening, grouping, ordering and switching them, and the cursor each keeps |
 | [`state`](state.md) | the builder's state: its sections, fragments, labels and records, and the reads every part of it shares |
 | [`stats`](stats.md) | what a builder measures of its work when the caller asks |

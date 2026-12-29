@@ -51,6 +51,8 @@ Uses types from [`masc.core.stream`](../core/stream.md).
 | [`Versioned`](#versioned) | `rec` | how the objects of a format state that an older command holds the version of the system they are built for |
 | [`Marking`](#marking) | `rec` | a directive that marks a symbol by bits of the format's own, which the neutral symbol has no field for |
 | [`Markings`](#markings) | `rec` | markings as a pointer to rows and a count, and the fact a format's neutral object holds a symbol's bits by |
+| [`Region`](#region) | `rec` | a kind of data a region of a section holds among its code |
+| [`Regions`](#regions) | `rec` | how a dialect states a region of data in a section, as two directives around it, none where `len` is zero |
 | [`Dialect`](#dialect) | `rec` | the assembly dialect of a format, for one architecture or every one |
 
 | Functions | |
@@ -58,6 +60,8 @@ Uses types from [`masc.core.stream`](../core/stream.md).
 | [`macho_mapped`](#macho_mapped) | the neutral flags a mach-o section of the segment `name` names holds before its attributes: allocated, and writable in a segment its layout maps writable, the writability mink's reader takes from the segment |
 | [`unit_operand`](#unit_operand) | the alignment operand that states a boundary of `align` bytes, a power of two, in unit `u` |
 | [`states_version`](#states_version) | whether a directive can state the version `v`, as clang takes none whose major number is zero |
+| [`region_named`](#region_named) | the kind of region the dialect `d` states by `word`, empty for none written, nil for a word it has none by |
+| [`region_coded`](#region_coded) | the kind of region the dialect `d` states whose number is `code`, nil for none |
 | [`marking_of`](#marking_of) | the marking of the dialect `d` a directive `name` states on architecture `a`, nil for none |
 | [`marked_by`](#marked_by) | the first marking of the dialect `d` for `a` among the bits `bits`, nil when they hold none |
 | [`attribute_bits`](#attribute_bits) | the bits every attribute word of the sections `s` states together |
@@ -81,6 +85,8 @@ Uses types from [`masc.core.stream`](../core/stream.md).
 | `WEAK_DEF_CAN_BE_HIDDEN` | `str` | `".weak_def_can_be_hidden"` |  |
 | `VARIANT_PCS` | `str` | `".variant_pcs"` |  |
 | `VARIANT_CC` | `str` | `".variant_cc"` |  |
+| `DATA_REGION` | `str` | `".data_region"` |  |
+| `END_DATA_REGION` | `str` | `".end_data_region"` |  |
 | `ELF` | `Dialect` | `Dialect{...}` | elf: `.L` local symbol names |
 | `COFF_X86_64` | `Dialect` | `Dialect{...}` | coff for x86-64, aarch64 and arm64ec: `.L` private names, `.comm` aligned by a power of two as the gnu assembler's pe `.comm` is ("Using as", `.comm`), and sections stated by their leader |
 | `COFF_AARCH64` | `Dialect` | `Dialect{...}` |  |
@@ -501,6 +507,43 @@ markings as a pointer to rows and a count, and the fact a format's neutral objec
 | `key` | `u32` | the kind of fact |
 | `shift` | `u64` | how many low bits of its value hold the bits, the symbol's index above them |
 
+### Region
+
+```mach
+pub rec Region {
+    word: str;
+    code: u16;
+}
+```
+
+a kind of data a region of a section holds among its code
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `word` | `str` | the word that states it, empty for the kind a region with no word has |
+| `code` | `u16` | the number the format's entry states it by |
+
+### Regions
+
+```mach
+pub rec Regions {
+    begin: str;
+    end:   str;
+    at:    *Region;
+    len:   u32;
+    key:   u32;
+}
+```
+
+how a dialect states a region of data in a section, as two directives around it, none where `len` is zero
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `begin` | `str` | the directive that begins one, its kind's word after it |
+| `end` | `str` | the directive that ends it |
+| `at` | `*Region` | the kinds, as a pointer to rows and a count |
+| `key` | `u32` | the kind of fact a neutral object holds one by, its section's index in the high word of the value and its start in the low, its length and kind the data as two little endian halfwords |
+
 ### Dialect
 
 ```mach
@@ -524,6 +567,7 @@ pub rec Dialect {
     sectioned: opt[u32];
     versioned: *Versioned;
     markings:  Markings;
+    regions:   Regions;
     unstated:  Unstateds;
 }
 ```
@@ -551,6 +595,7 @@ the assembly dialect of a format, for one architecture or every one
 | `sectioned` | `opt[u32]` | the key of the fact by which the format's reader states that a relocation's record names its target's section and not the symbol there, the relocation's index its value, as mach-o's local records do. none for a format whose records always name a symbol |
 | `versioned` | `*Versioned` | how its objects state the version of the system they are built for by an older command, nil for a dialect whose text states no such version |
 | `markings` | `Markings` | the directives that mark a symbol by bits of the format's own, none for a dialect with none |
+| `regions` | `Regions` | how its text states a region of data in a section, none for a dialect that states none |
 | `unstated` | `Unstateds` | the kinds of fact its text states nothing of, none for a dialect that does not name them |
 
 ## Functions
@@ -586,6 +631,22 @@ pub fun states_version(v: mink.catalog.os.Version) bool
 ```
 
 whether a directive can state the version `v`, as clang takes none whose major number is zero
+
+### region_named
+
+```mach
+pub fun region_named(d: *Dialect, word: View) *Region
+```
+
+the kind of region the dialect `d` states by `word`, empty for none written, nil for a word it has none by
+
+### region_coded
+
+```mach
+pub fun region_coded(d: *Dialect, code: u16) *Region
+```
+
+the kind of region the dialect `d` states whose number is `code`, nil for none
 
 ### marking_of
 
