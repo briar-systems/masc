@@ -134,6 +134,20 @@ labels, and masc writes none into a COFF object, where nothing needs them:
 note[disasm.unwritten] the text does not state 6 function definition records (a.o)
 ```
 
+What an ELF or Mach-O object records past its text is noted the same way. On ELF
+that is the header fields a plain header does not hold, as the OS ABI of an
+object with an indirect function, a GNU property or build attribute no trait
+holds, a section's type and flags its kind does not give, and the `st_other`
+bits past the visibility, as the variant calling convention of an AArch64
+function. On Mach-O it is the platform and SDK versions, the header flags, a
+section's attributes and reserved words, a symbol's `n_desc` bits, the linker
+optimization hints and the data in code entries. An alternate entry and a symbol
+kept unreferenced are noted too, as a link cuts and drops code by them:
+
+```
+note[disasm.unwritten] the text does not state 1 alternate entry symbol (a.o)
+```
+
 `-q` drops these notes. What the text cannot state at all is refused with
 `disasm.refused`, naming the section and offset, with nothing printed: a
 group that is no comdat group or whose signature is empty, a link-order
