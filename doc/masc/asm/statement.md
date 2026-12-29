@@ -32,6 +32,8 @@ Uses types from [`masc.build.state`](../build/state.md), [`masc.core.source`](..
 | [`put_section_name`](#put_section_name) | the section or group name `name` appended, bare or as a string |
 | [`word`](#word) | the statement of the one word `word` |
 | [`region`](#region) | the directive of the dialect's `regions` that begins a region of the kind `kind` |
+| [`hint`](#hint) | the directive of the dialect's `hints` opened on the kind `kind`, for `hint_place` to follow and the caller to end |
+| [`hint_place`](#hint_place) | the label `name` before instruction `k` of the hint opened last |
 | [`symbol_directive`](#symbol_directive) | the directive `name` opened on the symbol `symbol`, for the caller to end |
 | [`marks`](#marks) | the directives of the dialect `d` for `a` that mark the symbol `symbol` by the bits `bits` (`dialect.Marking`) |
 | [`directive_head`](#directive_head) | directive `d` of the dialect opened as a statement, its name and its word |
@@ -194,6 +196,22 @@ pub fun region(s: *Sink, regions: *masc.format.dialect.Regions, kind: *masc.form
 ```
 
 the directive of the dialect's `regions` that begins a region of the kind `kind`
+
+### hint
+
+```mach
+pub fun hint(s: *Sink, hints: *masc.format.dialect.Hints, kind: *masc.format.dialect.Hint)
+```
+
+the directive of the dialect's `hints` opened on the kind `kind`, for `hint_place` to follow and the caller to end
+
+### hint_place
+
+```mach
+pub fun hint_place(s: *Sink, k: u32, name: View)
+```
+
+the label `name` before instruction `k` of the hint opened last
 
 ### symbol_directive
 

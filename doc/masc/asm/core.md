@@ -46,7 +46,7 @@ Uses types from [`masc.asm.model`](model.md), [`masc.build.refusal`](../build/re
 | [`flag_string`](#flag_string) | the flag string that states `flags`, written to `out`, which holds FLAG_LETTERS bytes, none when a flag has no letter |
 | [`section_type`](#section_type) | the type a `.section` states for the section `name` of `kind` with `flags` and entries of `entsize` so it reads back to that kind under the object format's naming `n`, none when no type does |
 | [`coff_letters`](#coff_letters) | the flag string `spelled` read by the letters of the dialect's sections `d` |
-| [`macho_header`](#macho_header) | the `.section` line that reads back, under mach-o's naming `n` and the dialect's sections `d`, to a section named `name` of `kind`, `flags` and entries of `entsize`, a literal pointer `pointer` bytes wide, appended to `out`: the name alone when its convention opens it so, else the name and the first type word that classifies it so, alone or with the first attribute that does, and every attribute that states what it carries of `flags` and `attributes` |
+| [`macho_header`](#macho_header) | the `.section` line that reads back, under mach-o's naming `n` and the dialect's sections `d`, to a section named `name` of `kind`, `flags` and entries of `entsize`, a literal pointer `pointer` bytes wide, appended to `out`: the name alone when its convention opens it so, else the name and the first type word that classifies it so, alone or with the first attribute that does, and every attribute that states what it carries of `flags` |
 | [`coff_header`](#coff_header) | the `.section` line that reads back, under coff's naming `n` and the dialect's sections `d`, to a section named `name` of `kind`, `flags` and entries of `entsize`, under the selection of `rule`, nil for none, appended to `out` |
 | [`named_section`](#named_section) | the section the dialect's directive at the row's parameter enters by its own name, as `.text`, opened as that name's convention states |
 | [`keyed`](#keyed-1) | the keyed directive that enters a section of `kind`, none for a kind none enters |
@@ -231,13 +231,13 @@ the flag string `spelled` read by the letters of the dialect's sections `d`
 ### macho_header
 
 ```mach
-pub fun macho_header(out: *std.collections.vector.Vector[u8], n: *mink.format.contract.Naming, d: *masc.format.dialect.Sections, name: View, kind: *mink.model.section.Kind, flags: mink.model.section.Flags, entsize: u64, attributes: u64, pointer: u64, grouped: bool, coalesced: bool) err[Unwritten]
+pub fun macho_header(out: *std.collections.vector.Vector[u8], n: *mink.format.contract.Naming, d: *masc.format.dialect.Sections, name: View, kind: *mink.model.section.Kind, flags: mink.model.section.Flags, entsize: u64, pointer: u64, grouped: bool, coalesced: bool) err[Unwritten]
 ```
 
 the `.section` line that reads back, under mach-o's naming `n` and the dialect's sections `d`, to a section named
 `name` of `kind`, `flags` and entries of `entsize`, a literal pointer `pointer` bytes wide, appended to `out`: the name
 alone when its convention opens it so, else the name and the first type word that classifies it so, alone or with
-the first attribute that does, and every attribute that states what it carries of `flags` and `attributes`. a section in
+the first attribute that does, and every attribute that states what it carries of `flags`. a section in
 a group is refused, as mach-o holds none
 
 ### coff_header

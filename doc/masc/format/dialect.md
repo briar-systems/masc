@@ -36,7 +36,7 @@ Uses types from [`masc.core.stream`](../core/stream.md).
 | [`Selection`](#selection) | `rec` | a comdat selection word of a coff `.section` and the group rule it keeps |
 | [`Selections`](#selections) | `rec` | selections as a pointer to rows and a count |
 | [`Attribute`](#attribute) | `rec` | an attribute word of a mach-o `.section` and what it states of the section |
-| [`Attributes`](#attributes) | `rec` | attributes as a pointer to rows and a count, and the kind of fact that holds a section's bits of their own, whose value is the section's index in the high word and the bits in the low |
+| [`Attributes`](#attributes) | `rec` | attributes as a pointer to rows and a count |
 | [`Words`](#words) | `rec` | type words as a pointer to words and a count |
 | [`Unit`](#unit) | `tag` | what the alignment operand of a common storage directive counts |
 | [`Sections`](#sections) | `rec` | how a dialect's text states a section |
@@ -53,6 +53,8 @@ Uses types from [`masc.core.stream`](../core/stream.md).
 | [`Markings`](#markings) | `rec` | markings as a pointer to rows and a count, and the fact a format's neutral object holds a symbol's bits by |
 | [`Region`](#region) | `rec` | a kind of data a region of a section holds among its code |
 | [`Regions`](#regions) | `rec` | how a dialect states a region of data in a section, as two directives around it, none where `len` is zero |
+| [`Hint`](#hint) | `rec` | what a few instructions a link may shorten together form |
+| [`Hints`](#hints) | `rec` | how a dialect states a linker hint, none where `len` is zero |
 | [`Dialect`](#dialect) | `rec` | the assembly dialect of a format, for one architecture or every one |
 
 | Functions | |
@@ -62,9 +64,11 @@ Uses types from [`masc.core.stream`](../core/stream.md).
 | [`states_version`](#states_version) | whether a directive can state the version `v`, as clang takes none whose major number is zero |
 | [`region_named`](#region_named) | the kind of region the dialect `d` states by `word`, empty for none written, nil for a word it has none by |
 | [`region_coded`](#region_coded) | the kind of region the dialect `d` states whose number is `code`, nil for none |
+| [`takes_hints`](#takes_hints) | whether the dialect `d` states linker hints in an object of architecture `a` |
+| [`hint_named`](#hint_named) | the kind of hint the dialect `d` states by `word`, nil for a word it has none by |
+| [`hint_coded`](#hint_coded) | the kind of hint the dialect `d` states whose number is `code`, nil for none |
 | [`marking_of`](#marking_of) | the marking of the dialect `d` a directive `name` states on architecture `a`, nil for none |
 | [`marked_by`](#marked_by) | the first marking of the dialect `d` for `a` among the bits `bits`, nil when they hold none |
-| [`attribute_bits`](#attribute_bits) | the bits every attribute word of the sections `s` states together |
 | [`of`](#of) | the dialect of `f` for `a`, none for a format and architecture whose dialect masc does not state |
 
 ---
@@ -87,6 +91,8 @@ Uses types from [`masc.core.stream`](../core/stream.md).
 | `VARIANT_CC` | `str` | `".variant_cc"` |  |
 | `DATA_REGION` | `str` | `".data_region"` |  |
 | `END_DATA_REGION` | `str` | `".end_data_region"` |  |
+| `HINT_MOST` | `usize` | `3` | the most instructions a kind of hint names |
+| `LOH` | `str` | `".loh"` |  |
 | `ELF` | `Dialect` | `Dialect{...}` | elf: `.L` local symbol names |
 | `COFF_X86_64` | `Dialect` | `Dialect{...}` | coff for x86-64, aarch64 and arm64ec: `.L` private names, `.comm` aligned by a power of two as the gnu assembler's pe `.comm` is ("Using as", `.comm`), and sections stated by their leader |
 | `COFF_AARCH64` | `Dialect` | `Dialect{...}` |  |
@@ -205,7 +211,6 @@ pub rec Attribute {
     sets:    mink.model.section.Flags;
     clears:  mink.model.section.Flags;
     carried: bool;
-    bits:    u64;
 }
 ```
 
@@ -217,7 +222,6 @@ an attribute word of a mach-o `.section` and what it states of the section
 | `sets` | `mink.model.section.Flags` | the neutral flags it sets of a section's, which start allocated |
 | `clears` | `mink.model.section.Flags` | the neutral flags it clears |
 | `carried` | `bool` | whether the section carries the flags it sets whatever its kind, where any other attribute's flags classify the section with its type word and are its kind's |
-| `bits` | `u64` | the format's own bits it states, which the neutral section has no flag for and the object holds as a fact, 0 for none |
 
 ### Attributes
 
@@ -225,12 +229,10 @@ an attribute word of a mach-o `.section` and what it states of the section
 pub rec Attributes {
     at:  *Attribute;
     len: u32;
-    key: u32;
 }
 ```
 
-attributes as a pointer to rows and a count, and the kind of fact that holds a section's bits of their own, whose value
-is the section's index in the high word and the bits in the low
+attributes as a pointer to rows and a count
 
 ### Words
 
@@ -544,6 +546,45 @@ how a dialect states a region of data in a section, as two directives around it,
 | `at` | `*Region` | the kinds, as a pointer to rows and a count |
 | `key` | `u32` | the kind of fact a neutral object holds one by, its section's index in the high word of the value and its start in the low, its length and kind the data as two little endian halfwords |
 
+### Hint
+
+```mach
+pub rec Hint {
+    word:   str;
+    code:   u64;
+    places: u32;
+}
+```
+
+what a few instructions a link may shorten together form
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `word` | `str` | the word that states it |
+| `code` | `u64` | the number the format states it by |
+| `places` | `u32` | how many instructions it names, `HINT_MOST` at most |
+
+### Hints
+
+```mach
+pub rec Hints {
+    directive: str;
+    arch:      *mink.catalog.arch.Arch;
+    at:        *Hint;
+    len:       u32;
+    key:       u32;
+}
+```
+
+how a dialect states a linker hint, none where `len` is zero
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `directive` | `str` | the directive, followed by a kind's word and the labels before the instructions |
+| `arch` | `*mink.catalog.arch.Arch` | the architecture whose instructions the kinds are of |
+| `at` | `*Hint` | the kinds, as a pointer to rows and a count |
+| `key` | `u32` | the kind of fact a neutral object holds one by, its value the number of the hint's kind and its data the places of the instructions, a section's index and an offset in it each, as two little endian words |
+
 ### Dialect
 
 ```mach
@@ -568,6 +609,7 @@ pub rec Dialect {
     versioned: *Versioned;
     markings:  Markings;
     regions:   Regions;
+    hints:     Hints;
     unstated:  Unstateds;
 }
 ```
@@ -596,6 +638,7 @@ the assembly dialect of a format, for one architecture or every one
 | `versioned` | `*Versioned` | how its objects state the version of the system they are built for by an older command, nil for a dialect whose text states no such version |
 | `markings` | `Markings` | the directives that mark a symbol by bits of the format's own, none for a dialect with none |
 | `regions` | `Regions` | how its text states a region of data in a section, none for a dialect that states none |
+| `hints` | `Hints` | how its text states a linker hint, none for a dialect that states none |
 | `unstated` | `Unstateds` | the kinds of fact its text states nothing of, none for a dialect that does not name them |
 
 ## Functions
@@ -648,6 +691,30 @@ pub fun region_coded(d: *Dialect, code: u16) *Region
 
 the kind of region the dialect `d` states whose number is `code`, nil for none
 
+### takes_hints
+
+```mach
+pub fun takes_hints(d: *Dialect, a: *mink.catalog.arch.Arch) bool
+```
+
+whether the dialect `d` states linker hints in an object of architecture `a`
+
+### hint_named
+
+```mach
+pub fun hint_named(d: *Dialect, word: View) *Hint
+```
+
+the kind of hint the dialect `d` states by `word`, nil for a word it has none by
+
+### hint_coded
+
+```mach
+pub fun hint_coded(d: *Dialect, code: u64) *Hint
+```
+
+the kind of hint the dialect `d` states whose number is `code`, nil for none
+
 ### marking_of
 
 ```mach
@@ -663,14 +730,6 @@ pub fun marked_by(d: *Dialect, a: *mink.catalog.arch.Arch, bits: u64) *Marking
 ```
 
 the first marking of the dialect `d` for `a` among the bits `bits`, nil when they hold none
-
-### attribute_bits
-
-```mach
-pub fun attribute_bits(s: *Sections) u64
-```
-
-the bits every attribute word of the sections `s` states together
 
 ### of
 

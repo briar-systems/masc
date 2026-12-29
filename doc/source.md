@@ -231,6 +231,9 @@ returns to the section before the current one.
     .cstring
 ```
 
+masc's text for a Mach-O object is its own. It shares clang's names where the
+two state the same thing, and does not read all of clang's directives.
+
 `.subsections_via_symbols` states Mach-O's flag of the same name for the
 whole file.
 
@@ -316,6 +319,22 @@ A region holds at most 65535 bytes, and one that holds none is left out:
 Ltable:
     .long Lone-Ltable, Ltwo-Ltable
     .end_data_region
+```
+
+`.loh kind label, label[, label]` states that the AArch64 instructions at two or
+three labels of a Mach-O object work together to reach one address, as a linker
+optimization hint. A linker that finds the address close enough then writes them
+shorter. The kinds are `AdrpAdrp`, `AdrpLdr`, `AdrpAdd` and `AdrpLdrGot` of two
+instructions, and `AdrpAddLdr`, `AdrpLdrGotLdr`, `AdrpAddStr` and
+`AdrpLdrGotStr` of three. masc states the hint as written and does not check
+that the instructions match its kind:
+
+```
+Lpage:
+    adrp x0, _a@PAGE
+Lload:
+    ldr x0, [x0, _a@PAGEOFF]
+    .loh AdrpLdr Lpage, Lload
 ```
 
 `.addrsig name, ...` states that the object lists which symbols' addresses
