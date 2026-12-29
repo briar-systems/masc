@@ -263,6 +263,13 @@ an undefined symbol of it.
 nothing compares, so a linker may leave it out of what the image exports. The
 name needs a `.globl` and a definition.
 
+`.variant_pcs name` on AArch64 and `.variant_cc name` on RISC-V mark an ELF
+function that passes or keeps registers the architecture's base calling
+convention does not. The dynamic loader then binds calls to it as it loads,
+since its resolver, run on a first call, keeps only the base convention's
+registers. A name the object does not define is an undefined symbol of it, and a
+private label is not marked.
+
 `.build_version macos, major, minor[, update]` states the oldest macOS a Mach-O
 object runs on, and `sdk_version major, minor[, update]` after it on the same
 line the SDK it was built with. `.macosx_version_min major, minor[, update]`

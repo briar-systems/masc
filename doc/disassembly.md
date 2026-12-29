@@ -161,8 +161,10 @@ as the `.build_version` or `.macosx_version_min` line that states them. An
 object that lists the symbols whose addresses are significant restates the list
 by `.addrsig` lines, a Mach-O alternate entry, a symbol a link keeps
 unreferenced and a weak definition it may hide print their `.alt_entry`,
-`.no_dead_strip` and `.weak_def_can_be_hidden`, and the constant-time ranges its
-mink note carries print as `.ct_begin` and `.ct_end` lines.
+`.no_dead_strip` and `.weak_def_can_be_hidden`, an ELF function of a variant
+calling convention prints its `.variant_pcs` or `.variant_cc`, and the
+constant-time ranges its mink note carries print as `.ct_begin` and `.ct_end`
+lines.
 
 A warning an ELF object hands the link prints as the `.gnu.warning` section
 that states it, after the other sections.
