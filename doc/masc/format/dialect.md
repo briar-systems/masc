@@ -69,6 +69,10 @@ Uses types from [`masc.core.stream`](../core/stream.md).
 | `MACHO_COPIES` | `CopySections` | `CopySections{...}` | the sections mach-o holds coalesced definitions in, which ld64 names for each segment and its holdings |
 | `UNKNOWN_FACT` | `Unstated` | `Unstated{...}` | what a fact of a dialect that names those its text leaves out is called when it is of no kind the dialect names |
 | `MAPPING_SYMBOL` | `Unstated` | `Unstated{...}` | what a mapping symbol is called where its pair does not expect one, so the text leaves it out for good |
+| `ALTERNATE_ENTRY` | `Unstated` | `Unstated{...}` | what the neutral object holds in a field of its own that the text of a dialect that names those it leaves out has no line for, so their keys are none: a symbol that names a further entry into the atom before it, a symbol a link keeps unreferenced, and the versions of the system and of the SDK the object was built for |
+| `KEPT_SYMBOL` | `Unstated` | `Unstated{...}` |  |
+| `PLATFORM_VERSION` | `Unstated` | `Unstated{...}` |  |
+| `SDK_VERSION` | `Unstated` | `Unstated{...}` |  |
 | `ELF` | `Dialect` | `Dialect{...}` | elf: `.L` local symbol names |
 | `COFF_X86_64` | `Dialect` | `Dialect{...}` | coff for x86-64, aarch64 and arm64ec: `.L` private names, `.comm` aligned by a power of two as the gnu assembler's pe `.comm` is ("Using as", `.comm`), and sections stated by their leader |
 | `COFF_AARCH64` | `Dialect` | `Dialect{...}` |  |
@@ -384,9 +388,11 @@ by the symbol, which mink writes as the same COMDAT
 
 ```mach
 pub rec Unstated {
-    key:  u32;
-    one:  str;
-    many: str;
+    key:       u32;
+    one:       str;
+    many:      str;
+    leftover:  bool;
+    sectioned: bool;
 }
 ```
 
@@ -397,17 +403,28 @@ a kind of fact the format's reader keeps of an object that the dialect's text st
 | `key` | `u32` | the kind's key among the format's facts |
 | `one` | `str` | what one of the kind is called |
 | `many` | `str` | what several are called |
+| `leftover` | `bool` | a fact of the kind holds the bits no trait row maps, so one whose bytes are all zero leaves nothing out |
+| `sectioned` | `bool` | a fact of the kind names a section in the high word of its value, so one of a section the assembler makes again (`Unstateds.made`) leaves nothing out |
 
 ### Unstateds
 
 ```mach
 pub rec Unstateds {
-    at:  *Unstated;
-    len: usize;
+    at:    *Unstated;
+    len:   usize;
+    made:  *u32;
+    mades: usize;
 }
 ```
 
 the kinds of fact a dialect's text states nothing of, in the order they are told
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `at` | `*Unstated` | the kinds |
+| `len` | `usize` | how many there are |
+| `made` | `*u32` | the keys of the facts that name, as their value, a section the assembler makes again from the object's traits, as elf's GNU property note. such a fact leaves nothing out |
+| `mades` | `usize` | how many keys there are |
 
 ### Dialect
 

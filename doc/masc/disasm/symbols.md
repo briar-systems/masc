@@ -10,7 +10,7 @@ Uses types from [`masc.core.set`](../core/set.md), [`masc.format.dialect`](../fo
 
 | Type | | |
 | :--- | :--- | :--- |
-| [`Left`](#left) | `rec` | how many facts of a kind an object holds that its text does not state |
+| [`Left`](#left) | `rec` | how much of a kind an object holds that its text does not state |
 
 | Functions | |
 | :--- | :--- |
@@ -18,7 +18,7 @@ Uses types from [`masc.core.set`](../core/set.md), [`masc.format.dialect`](../fo
 | [`unstated`](#unstated) | section `i` of the traits left out of the text, refused when a label or a relocation is in it |
 | [`significance`](#significance) | the `.addrsig` of each symbol whose address the object states significant (mink.format.significance), one of none where it states that no symbol's is, nothing where it states no significance |
 | [`declare`](#declare) | the declarations of symbol `i`: its source file, binding, visibility, type, size, and a value it is given |
-| [`unwritten_facts`](#unwritten_facts) | the facts of object `o` that its text in the dialect `d` does not state, appended to `out` a row for each kind the object holds, in the dialect's order, one for all of no kind it names, and one for its mapping symbols where the pair in `formats` does not expect them, so the assembler does not write them again |
+| [`unwritten_facts`](#unwritten_facts) | what object `o` holds that its text in the dialect `d` does not state, appended to `out` a row for each kind it holds: the kinds of fact in the dialect's order, one for all of no kind it names, what the neutral object holds in fields of its own, and its mapping symbols where the pair in `formats` does not expect them, so the assembler does not write them again |
 | [`unwritten`](#unwritten) | the traits of object `o` that its text in set `s` does not state, which the caller gives the assembler again, as the abi row and the trait rows `build.traits` and `build.state` take |
 
 ---
@@ -34,7 +34,7 @@ pub rec Left {
 }
 ```
 
-how many facts of a kind an object holds that its text does not state
+how much of a kind an object holds that its text does not state
 
 | Field | Type | |
 | :--- | :--- | :--- |
@@ -87,9 +87,10 @@ the declarations of symbol `i`: its source file, binding, visibility, type, size
 pub fun unwritten_facts(formats: *mink.format.registry.Registry, d: *masc.format.dialect.Dialect, o: *mink.model.object.Object, out: *std.collections.vector.Vector[Left]) bool
 ```
 
-the facts of object `o` that its text in the dialect `d` does not state, appended to `out` a row for each kind the
-object holds, in the dialect's order, one for all of no kind it names, and one for its mapping symbols where the pair
-in `formats` does not expect them, so the assembler does not write them again. a selection is stated by its section
+what object `o` holds that its text in the dialect `d` does not state, appended to `out` a row for each kind it holds:
+the kinds of fact in the dialect's order, one for all of no kind it names, what the neutral object holds in fields of
+its own, and its mapping symbols where the pair in `formats` does not expect them, so the assembler does not write
+them again
 
 | Parameter | |
 | :--- | :--- |
