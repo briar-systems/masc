@@ -123,6 +123,12 @@ Uses types from [`masc.core.field`](../core/field.md), [`masc.core.state`](../co
 | `LED` | `str` | `"symbol placed in a section whose own symbol leads its selection, which it would lead instead"` |  |
 | `NO_COPIES` | `str` | `"copy of a merged definition in a format that holds none"` |  |
 | `UNCUT` | `str` | `"file cut at its symbols in a format that cuts none so"` |  |
+| `NO_ENTRY` | `str` | `"alternate entry in a format whose files are not cut at their symbols"` |  |
+| `ENTERED_LATE` | `str` | `"alternate entry stated after the symbol is defined"` |  |
+| `ENTRY_STARTS` | `str` | `"alternate entry placed where a symbol must start an atom of its own"` |  |
+| `ENTRY_PLACED` | `str` | `"alternate entry at no place in a section"` |  |
+| `NO_RETAIN` | `str` | `"symbol kept unreferenced in a format that keeps only sections so"` |  |
+| `PRIVATE_RETAIN` | `str` | `"private label kept unreferenced, which is no symbol of the object"` |  |
 | `REORDERED` | `str` | `"section given a link order twice"` |  |
 | `ORDER` | `str` | `"section ordered after itself or after one the object holds no section for"` |  |
 | `RELOCATED_PAST` | `str` | `"relocation stated past its section's end, or at a label of another section"` |  |

@@ -141,11 +141,10 @@ holds, a section's type and flags its kind does not give, and the `st_other`
 bits past the visibility, as the variant calling convention of an AArch64
 function. On Mach-O it is the platform and SDK versions, the header flags, a
 section's attributes and reserved words, a symbol's `n_desc` bits, the linker
-optimization hints and the data in code entries. An alternate entry and a symbol
-kept unreferenced are noted too, as a link cuts and drops code by them:
+optimization hints and the data in code entries:
 
 ```
-note[disasm.unwritten] the text does not state 1 alternate entry symbol (a.o)
+note[disasm.unwritten] the text does not state 1 platform version (a.o)
 ```
 
 `-q` drops these notes. What the text cannot state at all is refused with
@@ -158,7 +157,9 @@ states and a significant address of a section symbol or a nameless one.
 A copy of a merged definition whose identity the object holds by its symbol
 rather than by a section's group, as on Mach-O, is stated by `.copy name,
 identity` before its label. An object that lists the symbols whose addresses
-are significant restates the list by `.addrsig` lines, and the constant-time
+are significant restates the list by `.addrsig` lines, a Mach-O alternate entry
+and a symbol a link keeps unreferenced print their `.alt_entry` and
+`.no_dead_strip`, and the constant-time
 ranges its mink note carries print as `.ct_begin` and `.ct_end` lines.
 
 A warning an ELF object hands the link prints as the `.gnu.warning` section
