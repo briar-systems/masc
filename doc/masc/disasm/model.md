@@ -13,6 +13,7 @@ Uses types from [`masc.asm.core`](../asm/core.md), [`masc.codec.narrow`](../code
 | [`Label`](#label) | `rec` | a place a label is printed at |
 | [`Site`](#site) | `rec` | a relocation at its place |
 | [`Mapped`](#mapped) | `rec` | a mapping symbol at its place |
+| [`Region`](#region) | `rec` | a region of a section that holds data among its code, which the text states |
 | [`Bound`](#bound) | `rec` | a relocation kind and a set-local fixup kind bound to it on the object's architecture |
 | [`Aimed`](#aimed) | `rec` | what a relocation refers to, as the text names it |
 | [`Step`](#step) | `rec` | one instruction of a statement as decoded |
@@ -104,6 +105,25 @@ a mapping symbol at its place
 | `code` | `bool` | whether it marks where code starts, else where data does |
 | `basis` | `usize` | for a code mark, the basis the code after it is read under, by its index among the disassembly's bases |
 | `name` | `View` | its symbol's name |
+
+### Region
+
+```mach
+pub rec Region {
+    section: u32;
+    start:   u64;
+    end:     u64;
+    kind:    *masc.format.dialect.Region;
+}
+```
+
+a region of a section that holds data among its code, which the text states
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `start` | `u64` | where it starts |
+| `end` | `u64` | the end of its bytes |
+| `kind` | `*masc.format.dialect.Region` | the kind of data |
 
 ### Bound
 
@@ -292,6 +312,7 @@ pub rec Disasm {
     stands:     std.collections.vector.Vector[u32];
     marking:    std.collections.vector.Vector[u64];
     attributed: std.collections.vector.Vector[u64];
+    regions:    std.collections.vector.Vector[Region];
     unnamed:    std.collections.vector.Vector[bool];
     line_table: opt[str];
     object:     View;
@@ -336,6 +357,7 @@ pub rec Disasm {
     xi:         usize;
     spoken:     masc.emit.line.Spoken;
     frames:     std.collections.vector.Vector[Framed];
+    gi:         usize;
     fi:         usize;
     open:       bool;
     si:         usize;
@@ -365,10 +387,11 @@ the state of one disassembly
 | `stands` | `std.collections.vector.Vector[u32]` | per symbol, the handle of the label that stands for a restated literal's leader, 0 for any other symbol |
 | `marking` | `std.collections.vector.Vector[u64]` | per symbol, the bits of the format's own its text marks it by (`dialect.Marking`), 0 for none |
 | `attributed` | `std.collections.vector.Vector[u64]` | per section, the bits of the format's own its text's attributes state (`dialect.Attribute`), 0 for none |
+| `regions` | `std.collections.vector.Vector[Region]` | the data regions the text states, in place order |
 | `unnamed` | `std.collections.vector.Vector[bool]` | per symbol, whether the text states it by an anchor as it does a nameless one, its own name shared |
 | `line_table` | `opt[str]` | the name the text refers to the line table by, none for a format with no line table section |
 | `object` | `View` | the object's name its folded defaults are named after, which the text states by `.object`, empty for none |
-| `marks` | `std.collections.vector.Vector[Mapped]` | the object's mapping symbols, in place order |
+| `marks` | `std.collections.vector.Vector[Mapped]` | where code and data start, by the object's mapping symbols and its data regions, in place order |
 | `marked` | `std.collections.vector.Vector[*masc.core.row.Row]` | the set's rows that take a marker operand, which a decoded instruction a marker relocation lies at is tried as |
 | `expansions` | `masc.core.compress.Expansions` | the set's compressions indexed by shorter row, which a compressed instruction is printed by the alias of the row it expands to through |
 | `refs` | `std.collections.vector.Vector[u32]` | per handle, less one, how many relocations name it |
@@ -397,6 +420,7 @@ the state of one disassembly
 | `forms` | `bool` | whether instructions are spelled by their rows' own forms |
 | `named` | `[relax.MAX_STEPS]u32` | the handles the statement being verified names, which its parse resolves |
 | `frames` | `std.collections.vector.Vector[Framed]` | the object's frames in the order the text begins them |
+| `gi` | `usize` | the first data region not yet ended |
 | `fi` | `usize` | the next frame to begin, the open one before it |
 | `open` | `bool` | whether a frame is begun and not yet ended |
 | `si` | `usize` | the next rule of the open frame to write |

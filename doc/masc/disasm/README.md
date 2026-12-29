@@ -23,6 +23,7 @@ The directory's root module is [`masc.disasm`](../disasm.md).
 | [`object`](object.md) |  |
 | [`output`](output.md) | the refusals a disassembly answers and the writing of its text |
 | [`pairs`](pairs.md) |  |
+| [`regions`](regions.md) | the data regions of an object, stated as the directives that begin and end them |
 | [`scopes`](scopes.md) | the scopes a disassembly enters and leaves to state what the object's selection does not admit |
 | [`sections`](sections.md) | the sections of a disassembly: their names, headers, markers and warnings |
 | [`sites`](sites.md) | a function an object file holds, as the constant-time walk reads it |

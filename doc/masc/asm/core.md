@@ -106,6 +106,7 @@ Uses types from [`masc.asm.model`](model.md), [`masc.build.refusal`](../build/re
 | `OBJECT` | `str` | `".object"` | the directive that names the object, which a source states over the name its maker gave |
 | `CT_BEGIN` | `str` | `".ct_begin"` | the directives that begin and end a range of code built to run in constant time |
 | `CT_END` | `str` | `".ct_end"` |  |
+| `REGION_KIND` | `str` | `"data regions are of no word, jt8, jt16 or jt32"` |  |
 | `ADDRSIG` | `str` | `".addrsig"` | the directive that states the significant addresses |
 | `BUILD_VERSION` | `str` | `".build_version"` | the directives that state the system and versions an object is built for, and the word before the SDK's |
 | `VERSION_MIN` | `str` | `".macosx_version_min"` |  |

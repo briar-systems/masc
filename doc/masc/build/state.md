@@ -51,6 +51,7 @@ Uses types from [`masc.build.stats`](stats.md), [`masc.core.field`](../core/fiel
 | [`Spelling`](#spelling) | `rec` | how the source spelled a trait it stated by the format's attribute tag, its bytes in the builder's texts |
 | [`Spelled`](#spelled) | `rec` | a trait the source stated by the object format's attribute tag, as it spelled it |
 | [`Ct`](#ct) | `rec` | a range of statements of one section marked as built to run in constant time |
+| [`Region`](#region) | `rec` | a range of statements of one section that hold data among its code |
 | [`Pointed`](#pointed) | `rec` | a frame's pointer at label `label`, the routine's or table's address, or with `indirect` a slot of the object that holds it |
 | [`Framed`](#framed) | `rec` | the frame of one function, stated by `cfi_start`, its rules and `cfi_end` |
 | [`Cfa`](#cfa) | `rec` | the canonical frame address an open frame's rules leave, as a register plus an offset that may scale, in dwarf numbers |
@@ -878,6 +879,7 @@ pub rec Builder {
     waiting:   std.collections.vector.Vector[Waiting];
     writers:   std.collections.vector.Vector[Writer];
     cts:       std.collections.vector.Vector[Ct];
+    regions:   std.collections.vector.Vector[Region];
     frames:    std.collections.vector.Vector[Framed];
     rules:     std.collections.vector.Vector[Ruled];
     kept:      std.collections.vector.Vector[Cfa];
@@ -958,6 +960,7 @@ reads a builder through their calls, as `masc.build.set_of` or `masc.build.label
 | `waiting` | `std.collections.vector.Vector[Waiting]` | the places waiting for the next instruction or data of a section |
 | `writers` | `std.collections.vector.Vector[Writer]` | what states records on the finished object, in the order they were added |
 | `cts` | `std.collections.vector.Vector[Ct]` | the ranges marked as built to run in constant time, the last open while `ct_end` is awaited |
+| `regions` | `std.collections.vector.Vector[Region]` | the data regions, the last open while its end is awaited (`masc.build.region`) |
 | `frames` | `std.collections.vector.Vector[Framed]` | the frames of the functions stated, the last open while `cfi_end` is awaited |
 | `rules` | `std.collections.vector.Vector[Ruled]` | the rules of every frame, each at the statement it precedes |
 | `kept` | `std.collections.vector.Vector[Cfa]` | the canonical frame addresses the open frame remembered, the last remembered last |
@@ -1094,6 +1097,22 @@ a range of statements of one section marked as built to run in constant time
 | `start` | `u32` | the statement it starts at |
 | `end` | `u32` | the statement it ends before, while `open` is false |
 | `open` | `bool` | whether `ct_end` is awaited |
+
+### Region
+
+```mach
+pub rec Region {
+    range: Ct;
+    kind:  *masc.format.dialect.Region;
+}
+```
+
+a range of statements of one section that hold data among its code
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `range` | `Ct` | the statements |
+| `kind` | `*masc.format.dialect.Region` | the kind of data |
 
 ### Pointed
 
