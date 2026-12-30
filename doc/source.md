@@ -418,6 +418,8 @@ another kind. The specifiers are each set's, listed on its page:
 - RISC-V: `%hi(sym)`, `%lo(sym)`, `%pcrel_hi(sym)` and the rest
 
 A specifier is read only under the formats whose dialect reads it.
+An `@` specifier follows the name, outside any quotes and before the addend,
+as in `"a@b"@PAGEOFF+8`. The `@` inside the quotes is part of the name.
 
 ## A whole example
 

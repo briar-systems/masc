@@ -30,7 +30,7 @@ not spell from a table:
 relative targets are the core's expression of their offset. registers are written by name, x87's as st(1), and read
 without regard to case.
 
-a symbol takes a relocation specifier after it, under each format, after a bare name, and without regard to case: `@PLT` on a call's or a jump's
+a relocation specifier follows a bare or quoted name and reads without regard to case: `@PLT` on a call's or a jump's
 target, and on a displacement or a 32-bit immediate the got, plt, tls and tlsdesc kinds, `@GOTPCREL`, `@GOT`,
 `@GOTOFF`, `@TPOFF`, `@DTPOFF`, `@GOTTPOFF`, `@TLSGD`, `@TLSLD`, `@TLSDESC` and `@TLSCALL`, and i386's `@NTPOFF`,
 `@INDNTPOFF`, `@GOTNTPOFF` and `@TLSLDM`, each bound on the architectures that relocate it
