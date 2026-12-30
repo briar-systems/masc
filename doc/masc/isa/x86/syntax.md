@@ -10,7 +10,7 @@ and `{z}` in braces after the operand they decorate, and a rounding control or `
 no immediate. what is written here is what the generator cannot state, the hooks of the operands the framework does
 not spell from a table:
   immediates  the core's decimal expressions, a negative value as `-16`, so an immediate that decodes signed prints signed and one that decodes either way
-              prints unsigned, and a register's name is never read as a symbol
+              prints unsigned, and a bare register name is never read as a symbol
   memory      `<size> ptr <segment>:[<base> + <scale>*<index> + <displacement>]{1to<n>}`, each part absent when the
               address has none, the displacement subtracted when negative and dropped when zero beside a register.
               the size is the word of the bits the operand accesses (byte, word, dword, fword, qword, tbyte, xmmword,
@@ -30,7 +30,7 @@ not spell from a table:
 relative targets are the core's expression of their offset. registers are written by name, x87's as st(1), and read
 without regard to case.
 
-a symbol takes a relocation specifier after it, under each format, after a bare name, and without regard to case: `@PLT` on a call's or a jump's
+a relocation specifier follows a bare or quoted name and reads without regard to case: `@PLT` on a call's or a jump's
 target, and on a displacement or a 32-bit immediate the got, plt, tls and tlsdesc kinds, `@GOTPCREL`, `@GOT`,
 `@GOTOFF`, `@TPOFF`, `@DTPOFF`, `@GOTTPOFF`, `@TLSGD`, `@TLSLD`, `@TLSDESC` and `@TLSCALL`, and i386's `@NTPOFF`,
 `@INDNTPOFF`, `@GOTNTPOFF` and `@TLSLDM`, each bound on the architectures that relocate it
