@@ -866,6 +866,7 @@ pub rec Writer {
     values:   *masc.core.operand.Value;
     format:   *mink.catalog.format.Format;
     sequence: bool;
+    reserved: bool;
 }
 ```
 
@@ -885,6 +886,7 @@ the state the printer hands a hook
 | `values` | `*masc.core.operand.Value` | the values of the instruction its row's own template writes, by operand index, as a typed literal's hook reads the id its width names. nil while an alias or a sequence is written |
 | `format` | `*mink.catalog.format.Format` | the object format whose dialect the text is, which admits its specifiers, nil for none known |
 | `sequence` | `bool` | whether the operands written are a sequence spelling's, whose steps specify the symbols themselves |
+| `reserved` | `bool` | whether a name that would read as a register must be quoted in an expression, as in x86 operands |
 
 ### Hook
 

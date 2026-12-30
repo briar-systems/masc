@@ -18,7 +18,7 @@ Uses types from [`masc.core.field`](../core/field.md), [`masc.core.operand`](../
 | [`bytes`](#bytes) | `len` bytes of `text` appended |
 | [`text`](#text) | `text` appended |
 | [`view`](#view) | the view `v` appended |
-| [`name`](#name) | symbol name `v` appended, bare or in quotes as `masc.syntax.name` spells it, refused for operand `op` when it has no spelling |
+| [`name`](#name) | symbol name `v` appended, bare or in quotes as `masc.syntax.name` spells it, quoted also where a register would be read instead, refused for operand `op` when it has no spelling |
 | [`escaped`](#escaped) | the bytes of `v` appended as a quoted name holds them, with `\` before each `masc.syntax.name` escapes |
 | [`decimal`](#decimal) | `value` appended in decimal, signed |
 | [`unsigned`](#unsigned) | `value` appended in decimal, unsigned |
@@ -75,8 +75,8 @@ the view `v` appended
 pub fun name(w: *masc.core.syntax.Writer, v: View, op: u8) err[masc.core.field.Refusal]
 ```
 
-symbol name `v` appended, bare or in quotes as `masc.syntax.name` spells it, refused for operand `op` when it has
-no spelling
+symbol name `v` appended, bare or in quotes as `masc.syntax.name` spells it, quoted also where a register would
+be read instead, refused for operand `op` when it has no spelling
 
 ### escaped
 
