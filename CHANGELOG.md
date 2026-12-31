@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-30
+
+### Added
+
+- `.loh` states linker optimization hints in AArch64 Mach-O objects. The assembler, listing and disassembler use labels to name the instructions a linker may shorten together (#849).
+
+### Changed
+
+- masc and its table generator require mink `^0.12.1`.
+- `live_support` is a section flag in mink 0.12. The separate attribute bits, `dialect.attribute_bits`, `refusal.NO_ATTRIBUTES` and the `attributes` argument of `asm.core.macho_header` are gone. Code building sections should set `mink.model.section.SUPPORT` in the flags instead (#849).
+
+### Fixed
+
+- A quoted symbol can take a binding specifier, as in `"a@b"@PAGEOFF+8`. Listings preserve the quotes when a name would be read as a register (#859).
+
 ## [0.10.11] - 2026-12-29
 
 ### Fixed
